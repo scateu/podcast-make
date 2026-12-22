@@ -10,7 +10,7 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
-from id3 import MAX_TAG_SIZE, comment, pack_syncsafe, read_id3, read_tag_body, syncsafe, text_fields
+from id3 import MAX_TAG_SIZE, comment, pack_syncsafe, picture_extension, read_id3, read_tag_body, syncsafe, text_fields
 
 
 FIELDS = {
@@ -50,6 +50,10 @@ def make_frame(key, text, version):
     if key in ("COMM", "USLT"):
         body += b"eng" + bom + terminator  # Forecast's empty short description
     body += bom + text.encode(codec)
+    return frame_bytes(key, body, version)
+
+
+def frame_bytes(key, body, version):
     size = pack_syncsafe(len(body)) if version == 4 else len(body).to_bytes(4, "big")
     return key.encode("ascii") + size + b"\0\0" + body
 
@@ -69,7 +73,7 @@ def validate(key, value):
         raise ValueError("enter a track number or track/total")
 
 
-def update_tag(tag, version, edits):
+def update_tag(tag, version, edits, picture=None):
     original = raw_frames(tag, version)
     fields = text_fields(tag, version)
     replacements = dict(edits)
@@ -108,7 +112,13 @@ def update_tag(tag, version, edits):
         replacements["COMM"] = notes
         if not has_separate_lyrics:
             replacements["USLT"] = notes
-    tag_data = b"".join(kept + [make_frame(key, value, version) for key, value in replacements.items() if value])
+    new_frames = [make_frame(key, value, version) for key, value in replacements.items() if value]
+    if picture is not None:
+        mime = {".jpg": b"image/jpeg", ".png": b"image/png"}.get(picture_extension(picture))
+        if not mime or len(picture) >= MAX_TAG_SIZE:
+            raise ValueError("front cover must be a JPEG or PNG smaller than 32 MiB")
+        new_frames.append(frame_bytes("APIC", b"\0" + mime + b"\0\x03\0" + picture, version))
+    tag_data = b"".join(kept + new_frames)
     if len(tag_data) > len(tag) and any(key in ("CHAP", "ASPI", "SEEK", "RBUF", "AENC", "POSS") for key, _ in original):
         raise ValueError("not enough ID3 padding to edit without moving audio offsets; original left untouched")
     size = len(tag) if len(tag_data) <= len(tag) else len(tag_data) + 1024
@@ -121,8 +131,8 @@ def identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def update(path, edits, expected=None):
-    if not edits:
+def update(path, edits, expected=None, *, picture=None):
+    if not edits and picture is None:
         return
     for key, value in edits.items():
         if key not in FIELDS:
@@ -147,7 +157,7 @@ def update(path, edits, expected=None):
             else:
                 raise ValueError("file does not start with ID3 or an MPEG audio frame")
 
-            new_tag = update_tag(tag, version, edits)
+            new_tag = update_tag(tag, version, edits, picture)
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".id3-", delete=False) as target:
                 temp_path = Path(target.name)
                 target.write(new_tag)

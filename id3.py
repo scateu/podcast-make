@@ -1,9 +1,10 @@
-"""Read the ID3v2.3/v2.4 text fields needed for a podcast feed."""
+"""Read ID3v2.3/v2.4 podcast metadata and embedded artwork."""
 
 import re
 
 
 TEXT_FIELDS = {b"TIT2", b"TALB", b"TPE1", b"TDRL", b"TDRC", b"TYER", b"TDAT", b"TLEN", b"TRCK"}
+METADATA_FRAMES = TEXT_FIELDS | {b"COMM", b"USLT"}
 ENCODINGS = ("latin-1", "utf-16", "utf-16-be", "utf-8")
 MAX_TAG_SIZE = 32 * 1024 * 1024
 
@@ -28,20 +29,25 @@ def decode_text(data, encoding, byte_order_source=b""):
     return data.decode(codec, errors="replace").split("\0", 1)[0].strip("\ufeff \t\r\n")
 
 
+def split_description(data, encoding):
+    if encoding not in (1, 2):
+        label, separator, body = data.partition(b"\0")
+        return (label, body) if separator else None
+    # UTF-16 terminates on a code-unit boundary, not at an arbitrary pair of zero bytes.
+    for i in range(0, len(data) - 1, 2):
+        if data[i:i + 2] == b"\0\0":
+            return data[:i], data[i + 2:]
+    return None
+
+
 def comment(data, encoding):
-    # After the 3-byte language code comes a terminated short description.
-    # Search on code-unit boundaries so UTF-16's high zero bytes don't split it.
-    text = data[3:]
-    width = 2 if encoding in (1, 2) else 1
-    terminator = b"\0" * width
-    for i in range(0, len(text) - width + 1, width):
-        if text[i:i + width] == terminator:
-            descriptor = text[:i]
-            return decode_text(descriptor, encoding), decode_text(text[i + width:], encoding, descriptor)
-    return "", ""
+    if (parts := split_description(data[3:], encoding)) is None:
+        return "", ""
+    label, body = parts
+    return decode_text(label, encoding), decode_text(body, encoding, label)
 
 
-def frames(tag, version, flags):
+def frames(tag, version, flags, wanted=METADATA_FRAMES):
     if version == 3 and flags & 0x80:
         tag = tag.replace(b"\xff\x00", b"\xff")
     offset = 0
@@ -62,7 +68,7 @@ def frames(tag, version, flags):
         offset = start + size
         if offset > len(tag):
             break
-        if frame_id not in TEXT_FIELDS and frame_id not in (b"COMM", b"USLT"):
+        if frame_id not in wanted:
             continue
 
         data = tag[start:offset]
@@ -104,9 +110,43 @@ def text_fields(tag, version, flags=0):
     return fields
 
 
-def read_id3(path):
+def read_tag(path):
     with path.open("rb") as mp3:
         header = mp3.read(10)
         if len(header) != 10 or header[:3] != b"ID3" or header[3] not in (3, 4):
-            return {}
-        return text_fields(read_tag_body(mp3, header), header[3], header[5])
+            return b"", 0, 0
+        return read_tag_body(mp3, header), header[3], header[5]
+
+
+def read_id3(path):
+    return text_fields(*read_tag(path))
+
+
+def picture_extension(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def export_artwork(path, directory):
+    """Write APIC pictures verbatim; never follow linked pictures or use tag text as a filename."""
+    exported = []
+    for _, encoding, frame in frames(*read_tag(path), wanted={b"APIC"}):
+        mime, separator, body = frame.partition(b"\0")
+        if not separator or not body or mime == b"-->":
+            continue
+        parts = split_description(body[1:], encoding)  # Skip the one-byte picture type.
+        if parts is None or not (extension := picture_extension(parts[1])):
+            continue
+        serial = f".{len(exported) + 1}" if exported else ""
+        output = directory / (path.name + serial + extension)
+        directory.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(parts[1])
+        exported.append(output)
+    return exported

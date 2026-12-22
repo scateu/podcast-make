@@ -3,19 +3,26 @@ import io
 import json
 import os
 import struct
+import subprocess
 import tempfile
 import unittest
+import wave
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
 from edit_id3 import make_frame, raw_frames, update
-from generate import ATOM, ITUNES, build
-from id3 import pack_syncsafe, read_id3, syncsafe
+from encode_mp3 import encode
+from generate import ATOM, ITUNES, build, episode_artwork
+from id3 import export_artwork, pack_syncsafe, read_id3, syncsafe
+from show_notes import render_notes
 
 
 AUDIO = b"\xff\xfb\x54\xc4" + b"sample audio bytes" + b"TAG" + bytes(125)
+JPEG = b"\xff\xd8\xff\xe0test image\xff\xd9"
+PNG = b"\x89PNG\r\n\x1a\ntest image"
 
 
 def frame(key, value, version=3, flag=0):
@@ -90,8 +97,74 @@ class PodcastTests(unittest.TestCase):
         self.assertEqual(read_id3(self.mp3), {"TIT2": "标题", "TRCK": "7/15"})
         self.assertTrue(self.mp3.read_bytes().endswith(AUDIO))
 
+    def test_export_multiple_v24_pictures_and_ignore_linked_frames(self):
+        # A multibyte description ends on a UTF-16 code-unit boundary.
+        utf16 = b"\xff\xfe" + "Cover 图".encode("utf-16-le") + b"\0\0"
+        images = (frame(b"APIC", b"\x01image/png\0\x03" + utf16 + PNG, 4)
+                  + frame(b"APIC", b"\x03-->\0\x03\0https://example.org/image.jpg", 4)
+                  + frame(b"APIC", b"\x03image/svg+xml\0\x00\0<svg/>", 4)
+                  + frame(b"APIC", b"\x03image/jpeg\0\x04\0" + JPEG.replace(b"\xff\xe0", b"\xff\x00\xe0"), 4, flag=0x02))
+        original = tagged(images, 4)
+        self.mp3.write_bytes(original)
+        output = export_artwork(self.mp3, self.root / "images" / "embedded")
+        self.assertEqual([path.name for path in output], [self.mp3.name + ".png", self.mp3.name + ".2.jpg"])
+        self.assertEqual([path.read_bytes() for path in output], [PNG, JPEG])
+        self.assertEqual(episode_artwork(self.mp3, self.root), f"images/embedded/{self.mp3.name}.2.jpg")
+        self.assertEqual(self.mp3.read_bytes(), original)
+
+    def test_show_notes_render_legacy_markup_and_plain_entities(self):
+        rendered = render_notes(
+            '&lt;p&gt;打印机&amp;CNC &lt;a href=&quot;https://music.163.com/#/album?id=34867218&quot;&gt;红与黑&lt;/a&gt;&lt;/p&gt;'
+            '&lt;p&gt;See Also: &lt;a&gt;https://new.shuge.org/&lt;/a&gt;&lt;/p&gt;'
+            '&lt;blockquote&gt;&lt;p&gt;Use promo code tuna&lt;/p&gt;&lt;/blockquote&gt;'
+        )
+        self.assertIn('<p>打印机&amp;CNC <a href="https://music.163.com/#/album?id=34867218">红与黑</a></p>', rendered)
+        self.assertIn('<a href="https://new.shuge.org/">https://new.shuge.org/</a>', rendered)
+        self.assertIn('<blockquote><p>Use promo code tuna</p></blockquote>', rendered)
+        self.assertEqual(render_notes("打印机&amp;CNC\n3 < 5 & 7 > 5"), "<p>打印机&amp;CNC\n3 &lt; 5 &amp; 7 &gt; 5</p>")
+
+    def test_show_notes_drop_active_markup_and_unsafe_links(self):
+        rendered = render_notes(
+            '<p onclick="bad()"><script>alert(1)</script><img src=x onerror="bad()">'
+            '<a href="java&#x09;script:bad()">unsafe</a> '
+            '<a href="https://example.org/?a=1&amp;b=2" onclick="bad()">safe</a></p>'
+        )
+        self.assertEqual(rendered, '<div class="episode-notes"><p>unsafe <a href="https://example.org/?a=1&amp;b=2">safe</a></p></div>')
+
+    def test_wav_encoder_tags_and_never_overwrites(self):
+        wav = self.root / "recording.wav"
+        with wave.open(str(wav), "wb") as source:
+            source.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            source.writeframes(bytes(32000))
+        original = wav.read_bytes()
+
+        def mock_lame(args, *, check):
+            self.assertTrue(check)
+            self.assertEqual(args[0], "lame")
+            self.assertEqual(Path(args[-2]), wav)
+            Path(args[-1]).write_bytes(AUDIO)
+
+        with patch("encode_mp3.subprocess.run", side_effect=mock_lame) as run:
+            encode(wav, self.mp3, "lame", {"TIT2": "中文", "TALB": "Show", "notes": "第一行\n第二行"}, JPEG)
+            with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+                encode(wav, self.mp3, "lame", {}, JPEG)
+            run.assert_called_once()
+        fields = read_id3(self.mp3)
+        self.assertEqual(fields, {"TIT2": "中文", "TALB": "Show", "COMM": "第一行\n第二行", "USLT": "第一行\n第二行", "TLEN": "1000"})
+        self.assertEqual(export_artwork(self.mp3, self.root / "art")[0].read_bytes(), JPEG)
+        self.assertTrue(self.mp3.read_bytes().endswith(AUDIO))
+        self.assertEqual(wav.read_bytes(), original)
+
+        dest = self.root / "failed.mp3"
+        with patch("encode_mp3.subprocess.run", side_effect=subprocess.CalledProcessError(1, "lame")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                encode(wav, dest, "lame", {})
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(self.root.glob(".podcast-encode-*")), [])
+
     def test_feed_and_page(self):
         config = json.loads(Path(__file__).with_name("podcast.json").read_text())
+        config.pop("apple_podcasts_url", None)
         config.update(base_url="https://pod.example/show", category="Society & Culture:Documentary")
         settings = self.root / "podcast.json"
         settings.write_text(json.dumps(config))
@@ -99,12 +172,15 @@ class PodcastTests(unittest.TestCase):
                                     + make_frame("TALB", "Test show", 3)
                                     + make_frame("COMM", "Line 1 & Line 2", 3)
                                     + make_frame("TLEN", "3585841", 3)
-                                    + make_frame("TYER", "2023", 3)))
+                                    + make_frame("TYER", "2023", 3)
+                                    + frame(b"APIC", b"\0image/jpeg\0\x03\0" + JPEG)))
         untitled = self.root / "older & untagged.MP3"
         untitled.write_bytes(AUDIO)
         os.utime(untitled, (0, 0))
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             build(self.root)
+        exported = self.root / "images" / "embedded" / (self.mp3.name + ".jpg")
+        self.assertEqual(exported.read_bytes(), JPEG)
         channel = ET.parse(self.root / "feed.xml").find("channel")
         self.assertFalse((self.root / "podcast.xml").exists())
         namespace = {"itunes": ITUNES, "atom": ATOM}
@@ -126,11 +202,26 @@ class PodcastTests(unittest.TestCase):
         self.assertEqual(UUID(guid.text).version, 5)
         html = (self.root / "index.html").read_text()
         self.assertIn(f'id="{guid.text}"', html)
+        self.assertIn(f'<img class="episode-artwork" src="images/embedded/{self.mp3.name}.jpg"', html)
+        self.assertEqual(html.count('class="episode-artwork"'), 1)
         self.assertIn("中文 &lt;title&gt; &amp; &quot;test&quot;", html)
         self.assertIn('rel="alternate" type="application/rss+xml" title="Test show" href="feed.xml"', html)
         self.assertIn('<a href="feed.xml">Subscribe via RSS</a>', html)
+        self.assertNotIn('>Apple Podcasts</a>', html)
         cover_header = (self.root / "podcast-cover.png").read_bytes()[16:26]
         self.assertEqual(struct.unpack(">IIBB", cover_header), (1400, 1400, 8, 2))
+        feed = (self.root / "feed.xml").read_bytes()
+        config["apple_podcasts_url"] = "https://podcasts.apple.com/us/podcast/example/id1234567890?a=1&b=2"
+        settings.write_text(json.dumps(config))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            build(self.root)
+        self.assertEqual((self.root / "feed.xml").read_bytes(), feed)
+        self.assertIn('id1234567890?a=1&amp;b=2">Apple Podcasts</a>', (self.root / "index.html").read_text())
+        config["apple_podcasts_url"] = "javascript:alert(1)"
+        settings.write_text(json.dumps(config))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "apple_podcasts_url"):
+            build(self.root)
+        config.pop("apple_podcasts_url")
         config["base_url"] = "https://new.pod.example/"
         settings.write_text(json.dumps(config))
         update(self.mp3, {"TIT2": "new title"})

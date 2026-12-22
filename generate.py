@@ -14,13 +14,15 @@ from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid5
 from xml.etree import ElementTree as ET
 
-from id3 import read_id3
+from id3 import export_artwork, read_id3
+from show_notes import render_notes, web_url
 
 
 ITUNES = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 ATOM = "http://www.w3.org/2005/Atom"
 FEED = "feed.xml"
 COVER = "podcast-cover.png"
+EMBEDDED_ART = "images/embedded"
 ISO_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 for prefix, uri in (("itunes", ITUNES), ("atom", ATOM)):
     ET.register_namespace(prefix, uri)
@@ -36,6 +38,8 @@ class Episode:
     author: str
     published: datetime
     duration: int | None
+    media_type: str = "audio/mpeg"
+    artwork: str = ""
 
     @property
     def url_path(self):
@@ -135,19 +139,36 @@ def rss(show, episodes):
     return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8", xml_declaration=False) + b"\n"
 
 
-def page(show, episodes):
+def episode_artwork(mp3, root):
+    """Export all supported pictures and pick the first JPEG for the page."""
+    for picture in export_artwork(mp3, root / EMBEDDED_ART):
+        if picture.suffix == ".jpg":
+            return picture.relative_to(root).as_posix()
+    return ""
+
+
+def page(show, episodes, *, media_dir=""):
     title, description = escape(show["title"]), escape(show["description"])
+    apple = show.get("apple_podcasts_url", "")
+    if not isinstance(apple, str) or (apple.strip() and not web_url(apple)):
+        raise ValueError("apple_podcasts_url must be an HTTP(S) URL or an empty string")
+    apple_link = f'<a href="{escape(web_url(apple))}">Apple Podcasts</a>' if apple.strip() else ""
     entries = []
     for episode in episodes:
         date = episode.published.date().isoformat()
-        url = "./" + episode.url_path
-        notes = f"<p>{escape(episode.description)}</p>" if episode.description != episode.title else ""
+        url = "./" + quote(media_dir) + episode.url_path
+        notes = render_notes(episode.description) if episode.description != episode.title else ""
+        artwork = (f'<img class="episode-artwork" src="{quote(episode.artwork)}" alt="" loading="lazy" decoding="async">'
+                   if episode.artwork else "")
+        player = f'<audio controls preload="none" src="{url}"></audio>' if episode.media_type.startswith("audio/") else ""
+        download = escape(Path(episode.filename).suffix[1:].upper())
         entries.append(f'''<article id="{episode.guid}">
   <h2>{escape(episode.title)}</h2>
   <time datetime="{date}">{date}</time>
+  {artwork}
   {notes}
-  <audio controls preload="none" src="{url}"></audio>
-  <a href="{url}" download>Download MP3</a>
+  {player}
+  <a href="{url}" download>Download {download}</a>
 </article>''')
     return f'''<!doctype html>
 <html lang="{escape(show['language'])}">
@@ -156,19 +177,31 @@ def page(show, episodes):
 <title>{title}</title>
 <link rel="alternate" type="application/rss+xml" title="{title}" href="{FEED}">
 <style>
-  :root {{ color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; }}
-  body {{ max-width: 42rem; margin: 3rem auto; padding: 0 1rem; overflow-wrap: anywhere; }}
-  header img {{ width: 5rem; height: 5rem; border-radius: .75rem; }}
-  article {{ border-top: 1px solid GrayText; padding: 1rem 0; margin-top: 1rem; }}
-  article h2 {{ margin: 0; }}
+  :root {{ color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; --rule: #d8dfde; --accent: #17685c; }}
+  @media (prefers-color-scheme: dark) {{ :root {{ --rule: #3c4545; --accent: #8bd8c9; }} }}
+  body {{ max-width: 42rem; margin: clamp(1.5rem, 6vw, 4rem) auto; padding: 0 1.25rem; overflow-wrap: anywhere; }}
+  header {{ padding-bottom: 1.5rem; }}
+  header img {{ width: 5rem; height: 5rem; border-radius: .75rem; object-fit: cover; }}
+  h1 {{ margin: .5rem 0; font-size: clamp(1.7rem, 5vw, 2.4rem); line-height: 1.2; }}
+  header p {{ margin: .5rem 0 1rem; }}
+  header nav {{ display: flex; flex-wrap: wrap; gap: .5rem; }}
+  header a {{ display: inline-block; padding: .25rem .75rem; border: 1px solid currentColor; border-radius: 999px; color: var(--accent); font-size: .875rem; text-underline-offset: .15em; }}
+  article {{ border-top: 1px solid var(--rule); padding: 1.25rem 0; }}
+  article h2 {{ margin: 0 0 .2rem; font-size: 1.25rem; line-height: 1.35; }}
+  time {{ color: GrayText; font-size: .875rem; font-variant-numeric: tabular-nums; }}
+  .episode-artwork {{ display: block; max-width: min(100%, 18rem); height: auto; margin: .75rem 0; border-radius: .5rem; }}
   p {{ white-space: pre-wrap; }}
+  blockquote {{ margin-inline: 0; padding-inline-start: 1rem; border-inline-start: 2px solid var(--rule); }}
   audio {{ display: block; width: 100%; margin: .75rem 0; }}
 </style>
 <header>
   <img src="{quote(show['artwork'])}" alt="" width="80" height="80">
   <h1>{title}</h1>
   <p>{description}</p>
-  <a href="{FEED}">Subscribe via RSS</a>
+  <nav aria-label="Subscribe">
+    <a href="{FEED}">Subscribe via RSS</a>
+    {apple_link}
+  </nav>
 </header>
 <main>
 {chr(10).join(entries)}
@@ -211,6 +244,8 @@ def build(root):
         raise ValueError("set language, an Apple category, and a boolean explicit value in podcast.json")
 
     episodes, album, artist = collect(root, UUID(show["guid_namespace"]))
+    for episode in episodes:
+        episode.artwork = episode_artwork(root / episode.filename, root)
     show["title"] = show["title"] or album or "Podcast"
     show["description"] = show["description"] or show["title"]
     show["author"] = show["author"] or artist or show["title"]
@@ -222,8 +257,9 @@ def build(root):
         show["artwork"] = COVER
         (root / COVER).write_bytes(placeholder_cover())
 
+    html = page(show, episodes)
     (root / FEED).write_bytes(rss(show, episodes))
-    (root / "index.html").write_text(page(show, episodes), encoding="utf-8")
+    (root / "index.html").write_text(html, encoding="utf-8")
     if parts.hostname == "example.com":
         print("Draft feed: set base_url in podcast.json before publishing.", file=sys.stderr)
     print(f"Built {FEED} and index.html ({len(episodes)} episodes)")

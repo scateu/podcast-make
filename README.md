@@ -1,6 +1,6 @@
 # podcast-make
 
-Turn a directory of tagged MP3s into an RSS feed and a static episode page. Requires **Python 3.10+** and `make`; no packages, encoding tools, or server-side code.
+Turn a directory of tagged MP3s into an RSS feed and a static episode page. Building the site requires only **Python 3.10+** and `make`; no packages, encoding tools, or server-side code.
 
 ## Build and publish
 
@@ -10,7 +10,19 @@ Turn a directory of tagged MP3s into an RSS feed and a static episode page. Requ
 4. Publish the generated files, the referenced artwork, and your MP3s at the configured URL. Serve them without authentication from a host that supports `HEAD` and byte-range requests. Serve `feed.xml` as `application/rss+xml` or `application/xml` and MP3s as `audio/mpeg`. Sample audio and the Forecast ZIP are not tracked in Git.
 5. In Apple Podcasts on macOS, choose **File → Add a Show by URL…** and enter your public `feed.xml` URL. This tests playback without listing the show. Directory publication is a separate step in Apple Podcasts Connect.
 
+`make` also extracts embedded MP3 artwork to `images/embedded/`, for example `images/embedded/episode.mp3.jpg`. Extra images in the same MP3 use `.2`, `.3`, and so on before the image extension. JPEG, PNG, GIF, and WebP images are exported without re-encoding; linked images are ignored. `index.html` displays the first embedded JPEG for each episode that has one. Publish `images/embedded/` alongside the page. The configured show cover and RSS feed are unchanged.
+
+The HTML page renders basic show-note formatting, including escaped HTML from the legacy feeds. Only a small set of formatting tags and HTTP(S) links is allowed. The RSS descriptions retain their original content.
+
 The default `example.com` URL builds a **draft**. Open `index.html` locally to preview the page and its players. See Apple’s [RSS feed requirements](https://podcasters.apple.com/support/823-podcast-requirements) and [test instructions](https://podcasters.apple.com/support/828-test-your-podcast).
+
+Once your show has an Apple Podcasts listing, add this optional top-level field to `podcast.json` (with a comma separating it from the other fields):
+
+```json
+"apple_podcasts_url": "https://podcasts.apple.com/us/podcast/example/id1234567890"
+```
+
+Use your show's link and rerun `make`. The button appears next to RSS in `index.html`; the feed is unchanged. Omit the field or set it to `""` to hide the button.
 
 ### Episode metadata
 
@@ -23,6 +35,18 @@ The default `example.com` URL builds a **draft**. Open `index.html` locally to p
 | Date | Complete `TDRL`, `TDRC`, or `TYER` + `TDAT`; then a `YYYY-MM-DD` filename prefix; then file modification time. Untimed dates use midnight UTC. |
 
 Episodes are newest first. Keep each published MP3 filename and the show's `guid_namespace` unchanged: they determine the episode GUID, independent of the title or hosting URL. The RSS structure follows [PodcastGenerator](https://github.com/PodcastGenerator/PodcastGenerator)'s `core/feed_generator.php` (inspected at `4e4fcbd`). PodcastGenerator reads XML sidecars; this implementation uses ID3 instead and writes RSS with Python's XML serializer.
+
+For the two archived Podcast Generator sites, see [the migration instructions](real-site-migration/README.md). Their builds preserve the published feeds' GUIDs and formatting.
+
+## Encode a WAV and tag it for the feed
+
+The optional encoder uses [LAME](https://lame.sourceforge.io/). Install it separately and make sure `lame` is on `PATH` (on macOS: `brew install lame`), then run:
+
+```sh
+python3 encode_mp3.py recording.wav 2026-12-22-episode.mp3
+```
+
+If you omit the output name, the MP3 is written next to the WAV. The helper prompts for the title, optional show and author, multiline notes (finish with a single `.`), and an optional JPEG or PNG path. It leaves the WAV untouched and refuses to overwrite an MP3. Notes are written to both `COMM` and `USLT`, and the image is embedded as the front cover. Put the resulting MP3 with your other episodes, then run `make`.
 
 ## Edit ID3 tags in the terminal
 
