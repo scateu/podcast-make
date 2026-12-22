@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 import wave
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -213,7 +214,7 @@ class PodcastTests(unittest.TestCase):
                                     + frame(b"APIC", b"\0image/jpeg\0\x03\0" + JPEG)))
         untitled = self.root / "older & untagged.MP3"
         untitled.write_bytes(AUDIO)
-        os.utime(untitled, (0, 0))
+        untitled.with_suffix(".publish.json").write_text('{"guid":"older-id","published":"2023-01-01T00:00:00Z"}')
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             build(self.root)
         exported = self.root / (self.mp3.name + ".jpeg")
@@ -226,7 +227,8 @@ class PodcastTests(unittest.TestCase):
         self.assertEqual(channel.find("itunes:category/itunes:category", namespace).get("text"), "Documentary")
         newest, older = channel.findall("item")
         self.assertEqual(newest.findtext("title"), '中文 <title> & "test"')
-        self.assertEqual(parsedate_to_datetime(newest.findtext("pubDate")).date().isoformat(), "2024-11-24")
+        self.assertEqual(parsedate_to_datetime(newest.findtext("pubDate")), datetime.fromisoformat(
+            json.loads(self.mp3.with_suffix(".publish.json").read_text())["published"]))
         self.assertEqual(newest.findtext("itunes:duration", namespaces=namespace), "3586")
         self.assertEqual(newest.find("enclosure").attrib,
                          {"url": "https://pod.example/show/2024-11-24-Bai.mp3",
@@ -272,13 +274,16 @@ class PodcastTests(unittest.TestCase):
         cover = self.root / "podcast-cover.jpeg"
         cover.write_bytes(JPEG)
         cover_mtime = cover.stat().st_mtime_ns
-        config.write_text(json.dumps({"base_url": "https://pod.example/", "artwork": cover.name,
-                                     "episodes": {self.mp3.name: {"guid": guid, "published": "2024-11-24T17:38:01+08:00"}}}))
+        config.write_text(json.dumps({"base_url": "https://pod.example/", "artwork": cover.name}))
+        self.mp3.with_suffix(".mp3.json").write_text(json.dumps({"guid": guid, "published": "2024-11-24T17:38:01+08:00"}))
         self.mp3.write_bytes(tagged(make_frame("TIT2", "Existing episode", 3)))
         with contextlib.redirect_stdout(io.StringIO()):
             build(self.root, flat=True)
         item = ET.parse(self.root / "feed.xml").find("channel/item")
         self.assertEqual(item.findtext("guid"), guid)
+        self.assertEqual(json.loads(self.mp3.with_suffix(".publish.json").read_text()),
+                         {"guid": guid, "published": "2024-11-24T17:38:01+08:00"})
+        self.assertEqual(json.loads(self.mp3.with_suffix(".mp3.json").read_text()), {})
         image = ET.parse(self.root / "feed.xml").find(f"channel/{{{ITUNES}}}image")
         self.assertEqual(image.get("href"), "https://pod.example/podcast-cover.jpeg")
         self.assertIn('<img src="podcast-cover.jpeg"', (self.root / "index.html").read_text())
@@ -310,9 +315,8 @@ class PodcastTests(unittest.TestCase):
         (self.root / "podcast-cover.jpeg").write_bytes(JPEG)
         (self.root / "site_info.json").write_text(json.dumps({
             "base_url": "https://pod.example/", "artwork": "podcast-cover.jpeg",
-            "episodes": {self.mp3.name: {"title": "Title from site JSON", "guid": "published-guid"}},
         }))
-        self.mp3.with_suffix(".mp3.json").write_text(json.dumps({"title": "Corrected title"}))
+        self.mp3.with_suffix(".mp3.json").write_text(json.dumps({"title": "Corrected title", "guid": "published-guid"}))
         with contextlib.redirect_stdout(io.StringIO()):
             build(self.root, flat=True)
         tagged_item, old_item = ET.parse(self.root / "feed.xml").findall("channel/item")
@@ -352,7 +356,8 @@ class PodcastTests(unittest.TestCase):
         self.assertIn("no usable embedded tags", warnings.getvalue())
         self.assertIn("no embedded JPEG", first_build.getvalue())
         self.assertIn(f"{metadata.name}  (ID3 + defaults)", first_build.getvalue())
-        self.assertIn("title: ID3; date: filename", first_build.getvalue())
+        self.assertIn("title: ID3", first_build.getvalue())
+        self.assertIn("date: first build UTC", first_build.getvalue())
         self.assertIn(f"{artwork.name}  (ID3 APIC)", first_build.getvalue())
         self.assertIn("defaults; no usable embedded tags", first_build.getvalue())
         self.assertEqual(json.loads(untagged.with_suffix(".mp3.json").read_text())["title"], untagged.stem)
@@ -371,7 +376,8 @@ class PodcastTests(unittest.TestCase):
         self.assertIn(f"JSON   reused   {metadata.name}  (exists; export skipped)", stdout.getvalue())
         self.assertIn(f"JPEG   reused   {artwork.name}  (exists; export skipped)", stdout.getvalue())
         self.assertEqual(originals, {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in originals})
-        self.assertEqual(ET.parse(self.root / "feed.xml").findtext("channel/item/title"), "Manually edited")
+        titles = ET.parse(self.root / "feed.xml").findall("channel/item/title")
+        self.assertIn("Manually edited", [title.text for title in titles])
         self.assertIn("Manually edited", (self.root / "index.html").read_text())
 
     def test_m4a_bootstraps_metadata_jpeg_and_audio_mp4_enclosure(self):
@@ -395,22 +401,23 @@ class PodcastTests(unittest.TestCase):
         self.assertEqual((saved["title"], saved["description"], saved["author"], saved["duration"]),
                          ("M4A 标题", "M4A notes", "Artist", 73))
         self.assertEqual(recording.with_suffix(".m4a.jpeg").read_bytes(), JPEG)
+        self.assertTrue(recording.with_suffix(".publish.json").is_file())
         self.assertIn("(M4A tags + defaults)", stdout.getvalue())
         self.assertIn("(M4A cover art)", stdout.getvalue())
         item = ET.parse(self.root / "feed.xml").find("channel/item")
         self.assertEqual(item.find("enclosure").get("type"), "audio/mp4")
         self.assertEqual(item.find("enclosure").get("url"), "https://pod.example/" + recording.name)
 
-    def test_clean_only_removes_reproducible_sidecars(self):
+    def test_clean_removes_generated_outputs_and_reproducible_sidecars(self):
         config = self.root / "site_info.json"
         (self.root / "podcast-cover.jpeg").write_bytes(JPEG)
-        config.write_text(json.dumps({"base_url": "https://pod.example/", "artwork": "podcast-cover.jpeg",
-                                     "episodes": {self.mp3.name: {"guid": "published-guid", "title": "Site override"}}}))
+        config.write_text(json.dumps({"base_url": "https://pod.example/", "artwork": "podcast-cover.jpeg"}))
         audio = tagged(make_frame("TIT2", "Tagged title", 3) + frame(b"APIC", b"\0image/jpeg\0\x03\0" + JPEG))
         edited = self.root / "2024-11-25-edited.mp3"
         malformed = self.root / "2024-11-26-invalid.mp3"
         untagged = self.root / "2024-11-27-untagged.mp3"
-        for path in (self.mp3, edited, malformed):
+        published = self.root / "2024-11-28-published.mp3"
+        for path in (self.mp3, edited, malformed, published):
             path.write_bytes(audio)
         untagged.write_bytes(AUDIO)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -425,29 +432,210 @@ class PodcastTests(unittest.TestCase):
         invalid_json, linked = malformed.with_suffix(".mp3.json"), untagged.with_suffix(".mp3.jpeg")
         invalid_json.write_text('{"title": "Incomplete"')
         linked.symlink_to(edit_jpeg)
-        keep = (edit_json, edit_jpeg, invalid_json, linked, untagged.with_suffix(".mp3.json"), config,
-                self.mp3, self.root / "feed.xml", self.root / "index.html", self.root / "podcast-cover.jpeg")
+        legacy = published.with_suffix(".mp3.json")
+        legacy.write_text(json.dumps(json.loads(legacy.read_text()) | {"published": "2024-11-28T00:00:00+00:00"}))
+        legacy_guid = published.with_suffix(".guid")
+        legacy_guid.write_text("legacy-guid\n")
+        records = tuple(self.root.glob("*.publish.json"))
+        keep = (edit_json, edit_jpeg, invalid_json, linked, legacy, untagged.with_suffix(".mp3.json"), config, legacy_guid, *records,
+                self.mp3, self.root / "podcast-cover.jpeg")
+        html_path = self.root / "index.html"
+        feed_path = self.root / "feed.xml"
+        published_before = {item.findtext("guid"): item.findtext("pubDate")
+                            for item in ET.parse(feed_path).findall("channel/item")}
+        self.assertTrue(html_path.is_file())
         before = {file: (file.read_bytes(), file.lstat().st_mtime_ns) for file in keep}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             clean_exports(self.root, flat=True)
         self.assertFalse(metadata.exists())
         self.assertFalse(artwork.exists())
+        self.assertFalse(html_path.exists())
+        self.assertFalse(feed_path.exists())
         self.assertEqual(before, {file: (file.read_bytes(), file.lstat().st_mtime_ns) for file in keep})
-        self.assertIn("matches a fresh export (ID3 + site overrides + defaults)", out.getvalue())
+        self.assertIn("matches a fresh export (ID3 + defaults)", out.getvalue())
+        self.assertIn("legacy publication state in JSON; run make to migrate it first", out.getvalue())
+        self.assertIn("not cleaned", out.getvalue())
         self.assertIn("matches embedded JPEG byte for byte", out.getvalue())
         self.assertIn("differs from a fresh export", out.getvalue())
         self.assertIn("differs from embedded JPEG", out.getvalue())
         self.assertIn("no usable embedded tags", out.getvalue())
         self.assertIn("cannot verify JSON", out.getvalue())
         self.assertIn("not a regular file", out.getvalue())
-        self.assertIn("Clean summary · 3 removed, 5 kept", out.getvalue())
+        self.assertIn("HTML   removed  index.html  (generated page)", out.getvalue())
+        self.assertIn("RSS    removed  feed.xml  (generated feed)", out.getvalue())
+        self.assertIn("Clean summary · 6 removed, 6 kept", out.getvalue())
 
         invalid_json.unlink()
+        legacy_guid.unlink()  # Remove the synthetic conflict before testing regeneration.
         with contextlib.redirect_stdout(io.StringIO()):
             build(self.root, flat=True)
         self.assertEqual(json.loads(metadata.read_text()), original)
         self.assertEqual(artwork.read_bytes(), JPEG)
+        self.assertIn("Keep my edit", html_path.read_text())
+        self.assertEqual({item.findtext("guid"): item.findtext("pubDate")
+                          for item in ET.parse(feed_path).findall("channel/item")}, published_before)
+
+    def test_clean_leaves_an_index_symlink_alone(self):
+        (self.root / "site_info.json").write_text('{"base_url": "https://pod.example/"}')
+        custom = self.root / "custom.html"
+        custom.write_text("Not generated")
+        index = self.root / "index.html"
+        index.symlink_to(custom)
+        with contextlib.redirect_stdout(io.StringIO()):
+            clean_exports(self.root, flat=True)
+        self.assertTrue(index.is_symlink())
+        self.assertEqual(custom.read_text(), "Not generated")
+
+    def test_live_duration_replaces_stale_mp3_values_without_changing_notes(self):
+        def mpeg(bitrate_index, size):
+            return bytes((0xff, 0xfb, (bitrate_index << 4) | 4, 0xc4)) + bytes(size - 4)
+
+        # 48 kHz, 1,152 samples/frame; mix 64/80 kbps and include a padding gap.
+        audio = (mpeg(5, 192) + mpeg(6, 240)) * 21
+        self.mp3.write_bytes(tagged(make_frame("TLEN", "99000", 3)).removesuffix(AUDIO) + audio + b"\0" + audio)
+        config = self.root / "site_info.json"
+        config.write_text(json.dumps({"base_url": "https://pod.example/"}))
+        sidecar = self.mp3.with_suffix(".mp3.json")
+        self.mp3.with_suffix(".guid").write_text("keep-this-guid\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        self.assertEqual(json.loads(sidecar.read_text())["duration"], 2)
+        self.assertFalse(self.mp3.with_suffix(".guid").exists())
+        custom = {"title": "Edited title", "description": "Keep my notes", "duration": 300}
+        sidecar.write_text(json.dumps(custom))
+        self.mp3.write_bytes(audio * 3)
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        self.assertEqual(json.loads(sidecar.read_text()), custom | {"duration": 3})
+        item = ET.parse(self.root / "feed.xml").find("channel/item")
+        self.assertEqual(item.findtext(f"{{{ITUNES}}}duration"), "3")
+        self.assertEqual(item.findtext("guid"), "keep-this-guid")
+        stamp = sidecar.stat().st_mtime_ns
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        self.assertEqual(sidecar.stat().st_mtime_ns, stamp)
+
+        overrides = {key: value for key, value in custom.items() if key != "duration"}
+        sidecar.write_text(json.dumps(overrides))
+        stamp = sidecar.stat().st_mtime_ns
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        self.assertEqual(json.loads(sidecar.read_text()), overrides)
+        self.assertEqual(sidecar.stat().st_mtime_ns, stamp)
+        self.assertEqual(ET.parse(self.root / "feed.xml").findtext(f"channel/item/{{{ITUNES}}}duration"), "3")
+
+    def test_flat_site_rejects_episode_metadata_in_show_config(self):
+        config = self.root / "site_info.json"
+        for field, value in (("episodes", {self.mp3.name: {"guid": "published-guid"}}),
+                             ("guid", "published-guid"), ("guid_namespace", "unused")):
+            with self.subTest(field=field):
+                config.write_text(json.dumps({"base_url": "https://pod.example/", field: value}))
+                with self.assertRaisesRegex(ValueError, r"GUIDs/dates to \.publish\.json"):
+                    build(self.root, flat=True)
+
+    def test_publication_survives_clean_rename_and_site_url_change(self):
+        config = self.root / "site_info.json"
+        config.write_text('{"base_url": "https://before.example/"}')
+        file = self.mp3.with_suffix(".publish.json")
+        self.mp3.write_bytes(tagged(make_frame("TIT2", "Title from tag", 3)))
+        file.write_text('{"guid":"https://before.example/published-episode","published":"2022-02-12T07:00:00+08:00"}\n')
+        self.mp3.with_suffix(".mp3.json").write_text('{}')
+        original = (file.read_bytes(), file.stat().st_mtime_ns)
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+            clean_exports(self.root, flat=True)
+        sidecar = self.mp3.with_suffix(".mp3.json")
+        self.assertFalse(sidecar.exists())
+        config.write_text('{"base_url": "https://after.example/"}')
+        renamed = self.root / "renamed.mp3"
+        self.mp3.rename(renamed)
+        file = file.rename(renamed.with_suffix(".publish.json"))
+        sidecar = renamed.with_suffix(".mp3.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        self.assertFalse({"guid", "published"} & json.loads(sidecar.read_text()).keys())
+        self.assertEqual((file.read_bytes(), file.stat().st_mtime_ns), original)
+        item = ET.parse(self.root / "feed.xml").find("channel/item")
+        self.assertEqual(item.findtext("guid"), "https://before.example/published-episode")
+        self.assertEqual(item.findtext("pubDate"), "Sat, 12 Feb 2022 07:00:00 +0800")
+        sidecar.write_text('{"guid": "conflicting-guid"}')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "GUID differs"):
+            build(self.root, flat=True)
+        self.assertEqual(sidecar.read_text(), '{"guid": "conflicting-guid"}')
+        self.assertEqual((file.read_bytes(), file.stat().st_mtime_ns), original)
+
+    def test_shared_audio_stem_cannot_share_publication_file(self):
+        (self.root / "site_info.json").write_text('{"base_url": "https://pod.example/"}')
+        self.mp3.write_bytes(AUDIO)
+        self.mp3.with_suffix(".m4a").write_bytes(AUDIO)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "same stem"):
+            build(self.root, flat=True)
+        self.assertFalse(self.mp3.with_suffix(".publish.json").exists())
+
+    def test_missing_publication_is_recovered_from_previous_feed(self):
+        (self.root / "site_info.json").write_text('{"base_url": "https://pod.example/"}')
+        self.mp3.write_bytes(tagged(make_frame("TIT2", "Published episode", 3)))
+        old_guid = "an-older-published-id"
+        old_date = "Sun, 11 Aug 2019 12:34:56 +0800"
+        feed = self.root / "feed.xml"
+        feed.write_text(
+            f'<rss><channel><item><guid>{old_guid}</guid><pubDate>{old_date}</pubDate>'
+            f'<enclosure url="https://before.example/media/{self.mp3.name}"/></item></channel></rss>'
+        )
+        original = feed.read_bytes()
+        cleanup = io.StringIO()
+        with contextlib.redirect_stdout(cleanup):
+            clean_exports(self.root, flat=True)
+        self.assertEqual(feed.read_bytes(), original)
+        self.assertIn("missing or invalid; save publication records first", cleanup.getvalue())
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            build(self.root, flat=True)
+        self.assertIn("recovered from previous feed", stdout.getvalue())
+        self.assertEqual(json.loads(self.mp3.with_suffix(".publish.json").read_text()),
+                         {"guid": old_guid, "published": "2019-08-11T12:34:56+08:00"})
+        item = ET.parse(self.root / "feed.xml").find("channel/item")
+        self.assertEqual((item.findtext("guid"), item.findtext("pubDate")), (old_guid, old_date))
+        # A newly added audio file isn't in the old feed and shouldn't block removal.
+        (self.root / "unpublished.mp3").write_bytes(AUDIO)
+        with contextlib.redirect_stdout(io.StringIO()):
+            clean_exports(self.root, flat=True)
+        self.assertFalse(feed.exists())
+
+    def test_first_build_records_utc_not_filename_tags_or_mtime(self):
+        (self.root / "site_info.json").write_text('{"base_url": "https://pod.example/"}')
+        self.mp3.write_bytes(tagged(make_frame("TDRL", "2020-03-01", 4) + make_frame("TDRC", "2021-05-31", 4), 4))
+        os.utime(self.mp3, (0, 0))
+        file = self.mp3.with_suffix(".publish.json")
+        with patch("generate.datetime", wraps=datetime) as clock, contextlib.redirect_stdout(io.StringIO()):
+            clock.now.return_value = datetime(2025, 6, 7, 12, 34, 56, 123456, tzinfo=timezone.utc)
+            build(self.root, flat=True)
+            clock.now.assert_called_once_with(timezone.utc)
+        state = json.loads(file.read_text())
+        self.assertEqual(state["published"], "2025-06-07T12:34:56+00:00")
+        state["published"] = "2024-06-01T16:30:00+08:00"
+        file.write_text(json.dumps(state))
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        item = ET.parse(self.root / "feed.xml").find("channel/item")
+        self.assertEqual(item.findtext("pubDate"), "Sat, 01 Jun 2024 16:30:00 +0800")
+        self.assertEqual(item.findtext("guid"), state["guid"])
+
+    def test_legacy_guid_conflict_leaves_old_publication_files_in_place(self):
+        (self.root / "site_info.json").write_text('{"base_url": "https://pod.example/"}')
+        self.mp3.write_bytes(AUDIO)
+        legacy = self.mp3.with_suffix(".guid")
+        legacy.write_text("legacy-id\n")
+        feed = self.root / "feed.xml"
+        previous = (f'<rss><channel><item><guid>different-id</guid>'
+                    f'<enclosure url="https://pod.example/{self.mp3.name}"/></item></channel></rss>')
+        feed.write_text(previous)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "GUID differs"):
+            build(self.root, flat=True)
+        self.assertEqual(feed.read_text(), previous)
+        self.assertEqual(legacy.read_text(), "legacy-id\n")
+        self.assertFalse(self.mp3.with_suffix(".publish.json").exists())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Read ID3v2.3/v2.4 and common M4A podcast metadata and artwork."""
 
 import re
+from mmap import ACCESS_READ, mmap
+from struct import unpack_from
 
 
 TEXT_FIELDS = {b"TIT2", b"TALB", b"TPE1", b"TDRL", b"TDRC", b"TYER", b"TDAT", b"TLEN", b"TRCK"}
@@ -120,6 +122,79 @@ def read_tag(path):
 
 def read_id3(path):
     return text_fields(*read_tag(path))
+
+
+def mpeg_frame(data, offset):
+    if offset + 4 > len(data):
+        return None
+    header, = unpack_from(">I", data, offset)
+    version, layer = (header >> 19) & 3, (header >> 17) & 3
+    bitrate, rate_index = (header >> 12) & 15, (header >> 10) & 3
+    if (header >> 21 != 0x7ff or version == 1 or layer != 1
+            or bitrate in (0, 15) or rate_index == 3):
+        return None
+    rate = (44100, 48000, 32000)[rate_index] // (1 if version == 3 else 2 if version == 2 else 4)
+    rates = ((0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320) if version == 3
+             else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160))
+    samples = 1152 if version == 3 else 576
+    size = samples * rates[bitrate] * 125 // rate + ((header >> 9) & 1)
+    if offset + size > len(data):
+        return None
+    return size, rate, samples
+
+
+def find_mpeg_frame(data, start):
+    end = min(len(data), start + 65536)
+    while (offset := data.find(b"\xff", start, end)) != -1:
+        start = offset + 1
+        first = mpeg_frame(data, offset)
+        if first is None:
+            continue
+        second = mpeg_frame(data, offset + first[0])
+        if second is None or second[1:] != first[1:]:
+            continue
+        following = offset + first[0] + second[0]
+        third = mpeg_frame(data, following)
+        if (third and third[1:] == first[1:]) or following == len(data):
+            return offset
+    return None
+
+
+def mp3_duration(path):
+    """Count MPEG Layer III samples, including variable-bitrate files; return ms."""
+    with path.open("rb") as source:
+        header = source.read(10)
+        if len(header) < 10:
+            return None
+        try:
+            start = 10 + syncsafe(header[6:10]) if header.startswith(b"ID3") else 0
+        except ValueError:
+            return None
+        with mmap(source.fileno(), 0, access=ACCESS_READ) as data:
+            offset = find_mpeg_frame(data, start)
+            if offset is None:
+                return None
+            size, rate, samples = mpeg_frame(data, offset)
+            version = (data[offset + 1] >> 3) & 3
+            mono = data[offset + 3] >> 6 == 3
+            xing = offset + 4 + ((17 if mono else 32) if version == 3 else (9 if mono else 17))
+            clock = 14112000  # A common multiple of all MPEG Layer III sample rates.
+            ticks = 0
+            # A Xing/Info header occupies its own frame, not part of the audio.
+            if xing + 4 <= offset + size and data[xing:xing + 4] in (b"Xing", b"Info"):
+                offset += size
+            while offset is not None:
+                frame = mpeg_frame(data, offset)
+                if frame is None or frame[1:] != (rate, samples):
+                    # Some encoders leave padding between runs of valid frames.
+                    offset = find_mpeg_frame(data, offset)
+                    if offset is None:
+                        break
+                    frame = mpeg_frame(data, offset)
+                size, rate, samples = frame
+                ticks += samples * (clock // rate)
+                offset += size
+            return ticks * 1000 // clock if ticks else None
 
 
 def picture_extension(data):

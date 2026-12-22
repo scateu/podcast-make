@@ -3,29 +3,32 @@
 import argparse
 import json
 import re
+import stat
 import struct
 import sys
+import tempfile
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from email.utils import format_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from html import escape
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 from xml.etree import ElementTree as ET
 
-from id3 import read_m4a, read_tag, tag_pictures, text_fields
+from id3 import mp3_duration, read_m4a, read_tag, tag_pictures, text_fields
 from show_notes import render_notes, web_url
 
 
 ITUNES = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 ATOM = "http://www.w3.org/2005/Atom"
 FEED = "feed.xml"
+INDEX = "index.html"
 COVER = "podcast-cover.png"
 MEDIA_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}
-EPISODE_FIELDS = ("title", "description", "author", "guid", "published", "duration")
-ISO_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+EPISODE_FIELDS = ("title", "description", "author", "duration")
+PUBLICATION_FIELDS = {"guid", "published"}
 for prefix, uri in (("itunes", ITUNES), ("atom", ATOM)):
     ET.register_namespace(prefix, uri)
 
@@ -33,14 +36,14 @@ for prefix, uri in (("itunes", ITUNES), ("atom", ATOM)):
 @dataclass
 class Episode:
     filename: str
-    guid: str
     size: int
     title: str
     description: str
     author: str
-    published: datetime
     duration: int | None
-    media_type: str = "audio/mpeg"
+    media_type: str
+    guid: str = ""
+    published: datetime | None = None
     artwork: str = ""
 
     @property
@@ -58,23 +61,6 @@ def clean(text):
     return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text).strip()
 
 
-def date_and_source(path, tags, mtime, tag_source):
-    old_date = tags.get("TDAT", "")  # v2.3 stores DDMM separately from the year.
-    year = tags.get("TYER", "")
-    legacy = f"{year}-{old_date[2:]}-{old_date[:2]}" if len(old_date) == 4 else ""
-    match = re.match(ISO_DATE + r"(?![0-9])", path.name)
-    for candidate, source in ((tags.get("TDRL", ""), tag_source), (tags.get("TDRC", ""), tag_source),
-                              (legacy, tag_source), (match[0] if match else "", "filename")):
-        if re.match(ISO_DATE, candidate):
-            try:
-                date = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            utc = date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date.astimezone(timezone.utc)
-            return utc, source
-    return datetime.fromtimestamp(mtime, timezone.utc), "file mtime"
-
-
 def report(label, action, filename, detail=""):
     print(f"    {label:<6} {action:<8} {filename}" + (f"  ({detail})" if detail else ""))
 
@@ -84,19 +70,116 @@ def audio_files(root):
             if path.is_file() and path.suffix.lower() in MEDIA_TYPES and not path.name.startswith("."))
 
 
-def episode_metadata(sidecar, defaults):
-    """Apply optional per-episode JSON on top of the saved site overrides."""
-    if not isinstance(defaults, dict):
-        raise ValueError("site episode metadata must be a JSON object")
+def read_episode_json(sidecar):
     if not sidecar.is_file():
-        return defaults
-    metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        return None
+    metadata = json.loads(sidecar.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     if not isinstance(metadata, dict):
         raise ValueError(f"{sidecar.name}: expected a JSON object")
-    unknown = metadata.keys() - set(EPISODE_FIELDS)
+    unknown = metadata.keys() - set(EPISODE_FIELDS) - PUBLICATION_FIELDS  # Allow legacy fields for migration.
     if unknown:
         raise ValueError(f"{sidecar.name}: unknown fields: {', '.join(sorted(unknown))}")
-    return defaults | metadata
+    return metadata
+
+
+def validate_guid(value, filename):
+    if isinstance(value, str):
+        value = value.strip()
+        if value and value == clean(value) and value.splitlines() == [value]:
+            return value
+    raise ValueError(f"{filename}: GUID must be a nonempty single line")
+
+
+def parse_published(value, filename):
+    if isinstance(value, str):
+        try:
+            date = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+            if date.tzinfo is not None:
+                return date
+        except ValueError:
+            pass
+    raise ValueError(f"{filename}: published must be an ISO 8601 timestamp with a time zone")
+
+
+def feed_publications(path):
+    if not path.is_file():
+        return {}
+    try:
+        channel = ET.parse(path).find("channel")
+    except ET.ParseError as error:
+        raise ValueError(f"{path.name}: cannot recover publication records from invalid RSS: {error}") from error
+    if channel is None:
+        raise ValueError(f"{path.name}: missing RSS channel; cannot recover publication records")
+    found = {}
+    for item in channel.findall("item"):
+        enclosure = item.find("enclosure")
+        if enclosure is not None:
+            name = unquote(urlsplit(enclosure.get("url", "")).path.rsplit("/", 1)[-1])
+            found.setdefault(name, []).append((item.findtext("guid"), item.findtext("pubDate")))
+    return found
+
+
+def read_regular(file):
+    if file.is_symlink() or not file.is_file():
+        raise ValueError(f"{file.name}: expected a regular file")
+    return file.read_text(encoding="utf-8")
+
+
+def read_publication(file):
+    state = json.loads(read_regular(file), object_pairs_hook=unique_object)
+    if not isinstance(state, dict) or state.keys() != PUBLICATION_FIELDS:
+        raise ValueError(f"{file.name}: expected exactly guid and published")
+    return validate_guid(state["guid"], file.name), parse_published(state["published"], file.name)
+
+
+def save_publication(path, namespace, saved, previous, first_build):
+    file = path.with_suffix(".publish.json")
+    legacy_file = path.with_suffix(".guid")
+    legacy = {}
+    if legacy_file.exists() or legacy_file.is_symlink():
+        legacy[legacy_file.name] = validate_guid(read_regular(legacy_file), legacy_file.name)
+    if "guid" in saved:
+        legacy[path.name + ".json"] = validate_guid(saved["guid"], path.name + ".json")
+    if file.exists() or file.is_symlink():
+        guid, published = read_publication(file)
+        if any(value != guid for value in legacy.values()):
+            raise ValueError(f"{file.name}: GUID differs from legacy metadata; resolve the conflict before building")
+        report("Publish", "reused", file.name, f"GUID and date kept · {published.isoformat()}")
+    else:
+        if len(previous) > 1:
+            raise ValueError(f"{FEED}: multiple published items for {path.name}; supply {file.name} explicitly")
+        previous_guid, previous_date = previous[0] if previous else (None, None)
+        if previous_guid is not None:
+            legacy[FEED] = validate_guid(previous_guid, FEED)
+        if len(set(legacy.values())) > 1:
+            raise ValueError(f"{file.name}: GUID differs across {', '.join(legacy)}; resolve the conflict before building")
+        guid = next(iter(legacy.values()), None) or str(uuid5(namespace, path.name))
+        guid_source = next(iter(legacy), "new")
+        if "published" in saved:
+            published = parse_published(saved["published"], path.name + ".json")
+            date_source = path.name + ".json"
+        elif previous_date is not None:
+            try:
+                published = parsedate_to_datetime(previous_date)
+            except (ValueError, OverflowError) as error:
+                raise ValueError(f"{FEED}: invalid pubDate for {path.name}; supply {file.name} explicitly") from error
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            date_source = "recovered from previous feed"
+        else:
+            published = first_build
+            date_source = "first build UTC" if not legacy and not previous else "no saved date; first build UTC, review before publishing"
+        state = {"guid": guid, "published": published.isoformat()}
+        # Write the complete file before creating its permanent name, without overwriting.
+        with tempfile.TemporaryDirectory(dir=file.parent) as folder:
+            temporary = Path(folder) / file.name
+            temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            file.hardlink_to(temporary)
+        report("Publish", "created", file.name, f"GUID: {guid_source}; date: {date_source} · {published.isoformat()}")
+    if legacy_file.name in legacy:
+        legacy_file.unlink()
+        report("GUID", "migrated", legacy_file.name, f"now in {file.name}")
+    return guid, published
 
 
 def inspect_audio(path, *, metadata, artwork):
@@ -120,53 +203,65 @@ def has_embedded_tags(path, tags):
     return bool(tags.keys() - {"TLEN"} if path.suffix.lower() == ".m4a" else tags)
 
 
-def make_episode(path, info, namespace, tags, saved, tag_source):
-    if not isinstance(saved, dict):
-        raise ValueError(f"{path.name}: episode metadata must be a JSON object")
+def live_duration(path, tags):
+    if path.suffix.lower() == ".m4a":
+        milliseconds = tags.get("TLEN")  # read_m4a obtains this from the movie header.
+        milliseconds = int(milliseconds) if milliseconds else None
+    else:
+        milliseconds = mp3_duration(path)
+    return (milliseconds + 500) // 1000 if milliseconds is not None else None
+
+
+def make_episode(path, info, tags, saved):
     title = tags.get("TIT2") or clean(path.stem)
     description = tags.get("COMM") or tags.get("USLT")
     milliseconds = tags.get("TLEN", "")
     duration = (int(milliseconds) + 500) // 1000 if re.fullmatch(r"[0-9]{1,12}", milliseconds) else None
-    published, date_source = date_and_source(path, tags, info.st_mtime, tag_source)
-    episode = Episode(path.name, str(uuid5(namespace, path.name)), info.st_size, title, description,
-                      tags.get("TPE1", ""), published, duration or None, MEDIA_TYPES[path.suffix.lower()])
-    for field in ("title", "description", "author", "guid", "duration"):
+    episode = Episode(path.name, info.st_size, title, description,
+                      tags.get("TPE1", ""), duration or None, MEDIA_TYPES[path.suffix.lower()])
+    for field in EPISODE_FIELDS:
         if field in saved:
             value = saved[field]
             if field == "duration" and (value is None or type(value) is int and value >= 0):
                 episode.duration = value
-            elif field != "duration" and isinstance(value, str) and (field != "guid" or clean(value)):
+            elif field != "duration" and isinstance(value, str):
                 setattr(episode, field, clean(value))
             else:
                 raise ValueError(f"{path.name}: invalid {field} override")
-    if "published" in saved:
-        if not isinstance(saved["published"], str):
-            raise ValueError(f"{path.name}: published date must be an ISO 8601 string")
-        episode.published = datetime.fromisoformat(saved["published"])
-        if episode.published.tzinfo is None:
-            raise ValueError(f"{path.name}: published date needs a time zone")
-        date_source = "site override"
     if "description" not in saved and not description:
         episode.description = episode.title
-    return episode, date_source
+    measured = live_duration(path, tags)
+    if measured is not None:
+        episode.duration = measured
+    return episode, measured
 
 
 def episode_json(episode):
-    metadata = {key: getattr(episode, key) for key in EPISODE_FIELDS}
-    metadata["published"] = episode.published.isoformat()
-    return metadata
+    return {key: getattr(episode, key) for key in EPISODE_FIELDS}
 
 
-def collect(root, namespace, overrides=None, *, infer_show=True):
-    if overrides is not None and not isinstance(overrides, dict):
-        raise ValueError("episodes must be an object keyed by MP3 filename")
-    overrides = overrides or {}
+def replace_episode_json(sidecar, metadata):
+    if sidecar.is_symlink():
+        raise ValueError(f"refusing to update episode JSON through a symlink: {sidecar.name}")
+    with tempfile.TemporaryDirectory(dir=sidecar.parent) as folder:
+        replacement = Path(folder) / sidecar.name
+        replacement.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        replacement.chmod(stat.S_IMODE(sidecar.stat().st_mode))
+        replacement.replace(sidecar)
+
+
+def collect(root, namespace, *, infer_show=True):
     episodes = []
     album = artist = ""
     paths = sorted(audio_files(root))
-    missing = overrides.keys() - {path.name for path in paths}
-    if missing:
-        raise ValueError(f"missing published audio: {', '.join(sorted(missing))}")
+    first_build = datetime.now(timezone.utc).replace(microsecond=0)
+    previous = None
+    stems = set()
+    for path in paths:
+        stem = path.stem.casefold()
+        if stem in stems:
+            raise ValueError(f"{path.name}: multiple audio files have the same stem; each .publish.json needs a unique stem")
+        stems.add(stem)
     for path in paths:
         print(f"\n  · {path.name}")
         if not re.fullmatch(r"[A-Za-z0-9._-]+", path.name):
@@ -180,14 +275,22 @@ def collect(root, namespace, overrides=None, *, infer_show=True):
             info = path.stat()
             if info.st_size == 0:
                 raise ValueError("empty audio file")
-            saved = episode_metadata(sidecar, overrides.get(path.name, {}))
-            tags, jpeg = inspect_audio(path, metadata=infer_show or not has_metadata or any(key not in saved for key in EPISODE_FIELDS),
+            existing = read_episode_json(sidecar)
+            saved = existing or {}
+            tags, jpeg = inspect_audio(path, metadata=is_m4a or infer_show or not has_metadata or any(key not in saved for key in EPISODE_FIELDS),
                                        artwork=not has_art)
         except (OSError, ValueError) as error:
             raise ValueError(f"{path.name}: {error}") from error
         album = album or tags.get("TALB", "")
         artist = artist or tags.get("TPE1", "")
-        episode, date_source = make_episode(path, info, namespace, tags, saved, tag_source)
+        episode, measured = make_episode(path, info, tags, saved)
+        publication = path.with_suffix(".publish.json")
+        prior_items = ()
+        if not (publication.exists() or publication.is_symlink()):
+            if previous is None:
+                previous = feed_publications(root / FEED)
+            prior_items = previous.get(path.name, ())
+        episode.guid, episode.published = save_publication(path, namespace, saved, prior_items, first_build)
         if not has_metadata:
             has_tags = has_embedded_tags(path, tags)
             if not has_tags:
@@ -195,13 +298,23 @@ def collect(root, namespace, overrides=None, *, infer_show=True):
             with sidecar.open("x", encoding="utf-8") as output:
                 output.write(json.dumps(episode_json(episode), ensure_ascii=False, indent=2) + "\n")
             source = tag_source + " + defaults" if has_tags else "defaults; no usable embedded tags"
-            if saved:
-                source += " + site overrides: " + ", ".join(key for key in EPISODE_FIELDS if key in saved)
             report("JSON", "created", sidecar.name, source)
-            print(f"                    title: {'site override' if 'title' in saved else tag_source if tags.get('TIT2') else 'filename'}; "
-                  f"date: {date_source}")
+            print(f"                    title: {tag_source if tags.get('TIT2') else 'filename'}")
         else:
-            report("JSON", "reused", sidecar.name, "exists; export skipped")
+            changes = []
+            for key in sorted(existing.keys() & PUBLICATION_FIELDS):
+                existing.pop(key)
+                changes.append(f"{key} moved to .publish.json")
+            # A missing duration in existing JSON is intentional: use the live
+            # measurement without expanding a file that only stores overrides.
+            if measured is not None and "duration" in existing and existing["duration"] != measured:
+                existing["duration"] = measured
+                changes.append(f"duration → {measured} s")
+            if changes:
+                replace_episode_json(sidecar, existing)
+                report("JSON", "updated", sidecar.name, "; ".join(changes) + "; other fields kept")
+            else:
+                report("JSON", "reused", sidecar.name, "exists; export skipped")
         if has_art:
             report("JPEG", "reused", artwork.name, "exists; export skipped")
             episode.artwork = artwork.name
@@ -353,11 +466,13 @@ def load_show(root, config, flat):
     show = json.loads(config.read_text(encoding="utf-8"))
     if not isinstance(show, dict) or not isinstance(show.get("base_url"), str):
         raise ValueError(f"{config.name}: base_url must be a string")
+    if "episodes" in show or "guid" in show or (flat and "guid_namespace" in show):
+        raise ValueError(f"{config.name}: keep only show settings here; move episode overrides to audio JSON and GUIDs/dates to .publish.json")
     if flat:
         defaults = dict(title="", description="", author="", owner_email="", language="en", category="Society & Culture",
-                        artwork="", explicit=False, guid_namespace=str(uuid5(NAMESPACE_URL, show.get("base_url", "").rstrip("/") + "/")))
+                        artwork="", explicit=False)
         show = defaults | show
-    for field in ("base_url", "title", "description", "author", "owner_email", "language", "category", "artwork", "guid_namespace"):
+    for field in ("base_url", "title", "description", "author", "owner_email", "language", "category", "artwork"):
         if not isinstance(show.get(field), str):
             raise ValueError(f"{config.name}: {field} must be a string")
         show[field] = clean(show[field])
@@ -368,19 +483,17 @@ def load_show(root, config, flat):
     show["base_url"] = show["base_url"].rstrip("/") + "/"
     if not show["language"] or not show["category"].partition(":")[0].strip() or not isinstance(show.get("explicit"), bool):
         raise ValueError(f"set language, an Apple category, and a boolean explicit value in {config.name}")
-    if show.get("episodes") is not None and not isinstance(show["episodes"], dict):
-        raise ValueError("episodes must be an object keyed by audio filename")
     if show.get("cover_jpeg") and not show["artwork"]:
         raise ValueError(f'{config.name}: replace cover_jpeg with "artwork": "podcast-cover.jpeg" and keep the JPEG beside it')
-    return show, config, parts.hostname
+    namespace = uuid5(NAMESPACE_URL, show["base_url"]) if flat else UUID(show["guid_namespace"])
+    return show, config, parts.hostname, namespace
 
 
 def build(root, *, config=None, flat=False):
-    show, config, hostname = load_show(root, config, flat)
+    show, config, hostname, namespace = load_show(root, config, flat)
     print(f"\n  Podcast build · {hostname}")
     print(f"  Settings      · {config.name}")
-    episodes, album, artist = collect(root, UUID(show["guid_namespace"]), show.get("episodes"),
-                                      infer_show=not show["title"] or not show["author"])
+    episodes, album, artist = collect(root, namespace, infer_show=not show["title"] or not show["author"])
     show["title"] = show["title"] or album or "Podcast"
     show["description"] = show["description"] or show["title"]
     show["author"] = show["author"] or artist or show["title"]
@@ -403,12 +516,12 @@ def build(root, *, config=None, flat=False):
 
     html = page(show, episodes)
     (root / FEED).write_bytes(rss(show, episodes))
-    (root / "index.html").write_text(html, encoding="utf-8")
+    (root / INDEX).write_text(html, encoding="utf-8")
     if hostname == "example.com":
         print(f"    ! Draft feed: set base_url in {config.name} before publishing.", file=sys.stderr)
     print("\n  Site output")
     report("RSS", "built", FEED, f"{len(episodes)} episode{'s' if len(episodes) != 1 else ''}")
-    report("HTML", "built", "index.html", f"{sum(bool(episode.artwork) for episode in episodes)} with artwork")
+    report("HTML", "built", INDEX, f"{sum(bool(episode.artwork) for episode in episodes)} with artwork")
 
 
 def unique_object(pairs):
@@ -418,20 +531,43 @@ def unique_object(pairs):
     return result
 
 
+def feed_cleanup_blocker(feed, paths):
+    # The previous feed is the migration source if a publication record is missing.
+    publication_missing = {}
+    for path in paths:
+        record = path.with_suffix(".publish.json")
+        try:
+            read_publication(record)
+        except (OSError, ValueError):
+            publication_missing[path.name] = record.name
+    if publication_missing:
+        try:
+            previous = feed_publications(feed)
+        except ValueError:
+            return "cannot verify publication records against the previous feed"
+        for name, record in publication_missing.items():
+            if name in previous:
+                return f"{record} missing or invalid; save publication records first"
+    return ""
+
+
 def clean_exports(root, *, config=None, flat=False):
-    """Remove only sidecars that can be reproduced from the current sources."""
-    show, _, hostname = load_show(root, config, flat)
-    namespace = UUID(show["guid_namespace"])
-    overrides = show.get("episodes") or {}
+    """Remove generated site output and reproducible episode sidecars."""
+    _, _, hostname, _ = load_show(root, config, flat)
     print(f"\n  Podcast clean · {hostname}")
     removed = kept = 0
-    for path in sorted(audio_files(root)):
+    paths = sorted(audio_files(root))
+    for path in paths:
         sidecar, artwork = (path.with_name(path.name + suffix) for suffix in (".json", ".jpeg"))
         candidates = [(label, file) for label, file in (("JSON", sidecar), ("JPEG", artwork))
                       if file.exists() or file.is_symlink()]
-        if not candidates:
+        protected = [file for suffix in (".publish.json", ".guid")
+                     if (file := path.with_suffix(suffix)).exists() or file.is_symlink()]
+        if not candidates and not protected:
             continue
         print(f"\n  · {path.name}")
+        for file in protected:
+            report("Publish", "kept", file.name, "publication state; not cleaned")
         tags, jpeg = inspect_audio(path, metadata=sidecar.is_file() and not sidecar.is_symlink(),
                                    artwork=artwork.is_file() and not artwork.is_symlink())
         tag_source = "M4A tags" if path.suffix.lower() == ".m4a" else "ID3"
@@ -449,12 +585,17 @@ def clean_exports(root, *, config=None, flat=False):
                 reason = "no usable embedded tags"
             else:
                 try:
-                    stored = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-                    episode, _ = make_episode(path, path.stat(), namespace, tags, overrides.get(path.name, {}), tag_source)
-                    # Compare content, not indentation or key order; distinguish booleans and numbers.
-                    matches = json.dumps(stored, sort_keys=True) == json.dumps(episode_json(episode), sort_keys=True)
-                    source = tag_source + (" + site overrides" if overrides.get(path.name) else "")
-                    reason = f"{'matches' if matches else 'differs from'} a fresh export ({source} + defaults)"
+                    stored = read_episode_json(file)
+                    if stored.keys() & PUBLICATION_FIELDS:
+                        reason = "legacy publication state in JSON; run make to migrate it first"
+                    elif not stored:
+                        matches = True
+                        reason = f"no overrides; all fields come from {tag_source} and defaults"
+                    else:
+                        episode, _ = make_episode(path, path.stat(), tags, {})
+                        # Compare content, not indentation or key order; distinguish booleans and numbers.
+                        matches = json.dumps(stored, sort_keys=True) == json.dumps(episode_json(episode), sort_keys=True)
+                        reason = f"{'matches' if matches else 'differs from'} a fresh export ({tag_source} + defaults)"
                 except ValueError as error:
                     reason = f"cannot verify JSON: {error}"
             if matches:
@@ -463,6 +604,21 @@ def clean_exports(root, *, config=None, flat=False):
             else:
                 kept += 1
             report(label, "removed" if matches else "kept", file.name, reason)
+    for label, filename, description in (("HTML", INDEX, "generated page"), ("RSS", FEED, "generated feed")):
+        output = root / filename
+        if not (output.exists() or output.is_symlink()):
+            continue
+        if output.is_symlink() or not output.is_file():
+            reason = "not a regular file"
+        else:
+            reason = feed_cleanup_blocker(output, paths) if filename == FEED else ""
+        if reason:
+            kept += 1
+            report(label, "kept", filename, reason)
+        else:
+            output.unlink()
+            removed += 1
+            report(label, "removed", filename, description)
     print(f"\n  Clean summary · {removed} removed, {kept} kept")
     if removed:
         print("  Run make to regenerate the removed files.")
@@ -470,7 +626,7 @@ def clean_exports(root, *, config=None, flat=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--clean", action="store_true", help="remove only reproducible episode JSON and JPEG files")
+    parser.add_argument("--clean", action="store_true", help="remove generated site output and reproducible episode JSON and JPEG files")
     command = clean_exports if parser.parse_args().clean else build
     try:
         project = Path(__file__).resolve().parent
