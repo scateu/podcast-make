@@ -19,6 +19,7 @@ from id3 import read_id3
 
 ITUNES = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 ATOM = "http://www.w3.org/2005/Atom"
+FEED = "feed.xml"
 COVER = "podcast-cover.png"
 ISO_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 for prefix, uri in (("itunes", ITUNES), ("atom", ATOM)):
@@ -102,7 +103,7 @@ def rss(show, episodes):
     channel = ET.SubElement(root, "channel")
     text(channel, "title", show["title"])
     text(channel, "link", base)
-    ET.SubElement(channel, f"{{{ATOM}}}link", href=base + "podcast.xml", rel="self", type="application/rss+xml")
+    ET.SubElement(channel, f"{{{ATOM}}}link", href=base + FEED, rel="self", type="application/rss+xml")
     text(channel, "description", show["description"])
     text(channel, "language", show["language"])
     text(channel, i + "author", show["author"])
@@ -153,7 +154,7 @@ def page(show, episodes):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
-<link rel="alternate" type="application/rss+xml" title="{title}" href="podcast.xml">
+<link rel="alternate" type="application/rss+xml" title="{title}" href="{FEED}">
 <style>
   :root {{ color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; }}
   body {{ max-width: 42rem; margin: 3rem auto; padding: 0 1rem; overflow-wrap: anywhere; }}
@@ -167,7 +168,7 @@ def page(show, episodes):
   <img src="{quote(show['artwork'])}" alt="" width="80" height="80">
   <h1>{title}</h1>
   <p>{description}</p>
-  <a href="podcast.xml">Subscribe via RSS</a>
+  <a href="{FEED}">Subscribe via RSS</a>
 </header>
 <main>
 {chr(10).join(entries)}
@@ -221,11 +222,11 @@ def build(root):
         show["artwork"] = COVER
         (root / COVER).write_bytes(placeholder_cover())
 
-    (root / "podcast.xml").write_bytes(rss(show, episodes))
+    (root / FEED).write_bytes(rss(show, episodes))
     (root / "index.html").write_text(page(show, episodes), encoding="utf-8")
     if parts.hostname == "example.com":
         print("Draft feed: set base_url in podcast.json before publishing.", file=sys.stderr)
-    print(f"Built podcast.xml and index.html ({len(episodes)} episodes)")
+    print(f"Built {FEED} and index.html ({len(episodes)} episodes)")
 
 
 if __name__ == "__main__":

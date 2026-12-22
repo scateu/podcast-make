@@ -105,10 +105,11 @@ class PodcastTests(unittest.TestCase):
         os.utime(untitled, (0, 0))
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             build(self.root)
-        channel = ET.parse(self.root / "podcast.xml").find("channel")
+        channel = ET.parse(self.root / "feed.xml").find("channel")
+        self.assertFalse((self.root / "podcast.xml").exists())
         namespace = {"itunes": ITUNES, "atom": ATOM}
         self.assertEqual(channel.findtext("title"), "Test show")
-        self.assertEqual(channel.find("atom:link", namespace).get("href"), "https://pod.example/show/podcast.xml")
+        self.assertEqual(channel.find("atom:link", namespace).get("href"), "https://pod.example/show/feed.xml")
         self.assertEqual(channel.find("itunes:category/itunes:category", namespace).get("text"), "Documentary")
         newest, older = channel.findall("item")
         self.assertEqual(newest.findtext("title"), '中文 <title> & "test"')
@@ -123,8 +124,11 @@ class PodcastTests(unittest.TestCase):
         guid = newest.find("guid")
         self.assertEqual(guid.get("isPermaLink"), "false")
         self.assertEqual(UUID(guid.text).version, 5)
-        self.assertIn(f'id="{guid.text}"', (self.root / "index.html").read_text())
-        self.assertIn("中文 &lt;title&gt; &amp; &quot;test&quot;", (self.root / "index.html").read_text())
+        html = (self.root / "index.html").read_text()
+        self.assertIn(f'id="{guid.text}"', html)
+        self.assertIn("中文 &lt;title&gt; &amp; &quot;test&quot;", html)
+        self.assertIn('rel="alternate" type="application/rss+xml" title="Test show" href="feed.xml"', html)
+        self.assertIn('<a href="feed.xml">Subscribe via RSS</a>', html)
         cover_header = (self.root / "podcast-cover.png").read_bytes()[16:26]
         self.assertEqual(struct.unpack(">IIBB", cover_header), (1400, 1400, 8, 2))
         config["base_url"] = "https://new.pod.example/"
@@ -132,7 +136,7 @@ class PodcastTests(unittest.TestCase):
         update(self.mp3, {"TIT2": "new title"})
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             build(self.root)
-        self.assertEqual(ET.parse(self.root / "podcast.xml").findtext("channel/item/guid"), guid.text)
+        self.assertEqual(ET.parse(self.root / "feed.xml").findtext("channel/item/guid"), guid.text)
 
 
 if __name__ == "__main__":
