@@ -12,12 +12,6 @@ Turn a directory of tagged MP3s into an RSS feed and a static episode page. Requ
 
 The default `example.com` URL builds a **draft**. Open `index.html` locally to preview the page and its players. See Apple’s [RSS feed requirements](https://podcasters.apple.com/support/823-podcast-requirements) and [test instructions](https://podcasters.apple.com/support/828-test-your-podcast).
 
-### Preview over HTTP
-
-`make serve` rebuilds the site and starts a standard-library server at `http://127.0.0.1:8000/`. Set `base_url` in `podcast.json` to that address for a same-machine feed test, or set it to your LAN address and run `make serve BIND=0.0.0.0` to test from another device on the same network. Set `PORT=8001` (and update `base_url`) if port 8000 is already occupied.
-
-Unlike `python3 -m http.server`, this server supports `HEAD` and single byte ranges. A request with `Range: bytes=0-1` to an episode URL should return `206 Partial Content`. It serves only the page, feed, show cover, and MP3s. It's for previews on a trusted network, not public hosting.
-
 ### Episode metadata
 
 | Feed field | Source |
