@@ -13,10 +13,10 @@ from unittest.mock import patch
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
-from edit_id3 import make_frame, raw_frames, update
-from encode_mp3 import encode
+from edit_id3 import Chapter, make_frame, raw_frames, update
+from encode_mp3 import BITRATES, chapter_time, encode
 from generate import ATOM, ITUNES, build, episode_artwork
-from id3 import export_artwork, pack_syncsafe, read_id3, syncsafe
+from id3 import export_artwork, pack_syncsafe, read_id3, read_tag, syncsafe, text_fields
 from show_notes import render_notes
 
 
@@ -140,7 +140,7 @@ class PodcastTests(unittest.TestCase):
 
         def mock_lame(args, *, check):
             self.assertTrue(check)
-            self.assertEqual(args[0], "lame")
+            self.assertEqual(args[:-2], ["lame", "--silent", "--cbr", "-b", "64"])
             self.assertEqual(Path(args[-2]), wav)
             Path(args[-1]).write_bytes(AUDIO)
 
@@ -161,6 +161,44 @@ class PodcastTests(unittest.TestCase):
                 encode(wav, dest, "lame", {})
         self.assertFalse(dest.exists())
         self.assertEqual(list(self.root.glob(".podcast-encode-*")), [])
+
+    def test_forecast_bitrates_and_chapter_metadata(self):
+        self.assertEqual(BITRATES, (64, 80, 96, 128, 160, 192, 224, 256, 320))
+        self.assertEqual(chapter_time("1:08:30.25"), 4110250)
+        with self.assertRaises(ValueError):
+            chapter_time("00:60")
+
+        wav = self.root / "chapter.wav"
+        with wave.open(str(wav), "wb") as source:
+            source.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            source.writeframes(bytes(32000))
+
+        def mock_lame(args, *, check):
+            self.assertTrue(check)
+            self.assertEqual(args[:-2], ["lame", "--silent", "--cbr", "-b", "320", "--resample", "32"])
+            Path(args[-1]).write_bytes(AUDIO)
+
+        chapters = [Chapter(0, "开场", "https://example.org/", PNG), Chapter(500, "结尾")]
+        with patch("encode_mp3.subprocess.run", side_effect=mock_lame):
+            encode(wav, self.mp3, "lame", {}, JPEG, bitrate=320, chapters=chapters)
+            with self.assertRaisesRegex(ValueError, "must increase"):
+                encode(wav, self.root / "bad.mp3", "lame", {}, bitrate=320, chapters=chapters[::-1])
+        self.assertFalse((self.root / "bad.mp3").exists())
+        tag, version, _ = read_tag(self.mp3)
+        self.assertEqual(version, 3)
+        raw = raw_frames(tag, version)
+        self.assertEqual(dict(raw)["CTOC"][10:], b"toc\0\x03\x02chp0\0chp1\0")
+        chapter_bodies = [frame[10:] for key, frame in raw if key == "CHAP"]
+        for index, start in enumerate((0, 500)):
+            element, _, payload = chapter_bodies[index].partition(b"\0")
+            self.assertEqual(element, f"chp{index}".encode("ascii"))
+            self.assertEqual(struct.unpack(">4I", payload[:16]), (start, start + 500, 0xffffffff, 0xffffffff))
+            self.assertEqual(text_fields(payload[16:], version)["TIT2"], chapters[index].title)
+            if index == 0:
+                nested = dict(raw_frames(payload[16:], version))
+                self.assertEqual(nested["WXXX"][10:], b"\0chapter url\0https://example.org/")
+                self.assertEqual(nested["APIC"][10:], b"\0image/png\0\0\0" + PNG)
+        self.assertEqual(export_artwork(self.mp3, self.root / "art")[0].read_bytes(), JPEG)
 
     def test_feed_and_page(self):
         config = json.loads(Path(__file__).with_name("podcast.json").read_text())

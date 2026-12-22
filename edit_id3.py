@@ -5,12 +5,15 @@ import os
 import re
 import shutil
 import stat
+import struct
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 from id3 import MAX_TAG_SIZE, comment, pack_syncsafe, picture_extension, read_id3, read_tag_body, syncsafe, text_fields
+from show_notes import web_url
 
 
 FIELDS = {
@@ -18,6 +21,14 @@ FIELDS = {
     "date": "Recording date (YYYY or YYYY-MM-DD)", "TRCK": "Track (number or number/total)",
     "TLEN": "Duration (milliseconds)",
 }
+
+
+@dataclass(frozen=True)
+class Chapter:
+    start_ms: int
+    title: str
+    url: str = ""
+    picture: bytes | None = None
 
 
 def raw_frames(tag, version):
@@ -58,6 +69,42 @@ def frame_bytes(key, body, version):
     return key.encode("ascii") + size + b"\0\0" + body
 
 
+def picture_frame(picture, version, kind):
+    mime = {".jpg": b"image/jpeg", ".png": b"image/png"}.get(picture_extension(picture))
+    if not mime or len(picture) >= MAX_TAG_SIZE:
+        raise ValueError("artwork must be a JPEG or PNG smaller than 32 MiB")
+    return frame_bytes("APIC", b"\0" + mime + b"\0" + bytes([kind]) + b"\0" + picture, version)
+
+
+def chapter_frames(chapters, duration, version):
+    if not 0 < duration < 0xffffffff:
+        raise ValueError("chapters require a known WAV duration under 49 days")
+    if len(chapters) > 255:
+        raise ValueError("at most 255 chapters are supported")
+    ids = [f"chp{n}".encode("ascii") + b"\0" for n in range(len(chapters))]
+    # Flags 0x03 mark this table of contents as top-level and ordered.
+    yield frame_bytes("CTOC", b"toc\0\x03" + bytes([len(chapters)]) + b"".join(ids), version)
+    previous = -1
+    for index, chapter in enumerate(chapters):
+        start = chapter.start_ms
+        end = chapters[index + 1].start_ms if index + 1 < len(chapters) else duration
+        if not previous < start < end <= duration:
+            raise ValueError("chapter start times must increase and fall within the WAV duration")
+        previous = start
+        if not chapter.title.strip() or "\0" in chapter.title:
+            raise ValueError("chapters require a title without NUL characters")
+        data = ids[index] + struct.pack(">4I", start, end, 0xffffffff, 0xffffffff)
+        data += make_frame("TIT2", chapter.title, version)
+        if chapter.url:
+            url = web_url(chapter.url)
+            if not url or not url.isascii():
+                raise ValueError("chapter links must be ASCII HTTP(S) URLs (percent-escape non-ASCII characters)")
+            data += frame_bytes("WXXX", b"\0chapter url\0" + url.encode("ascii"), version)
+        if chapter.picture is not None:
+            data += picture_frame(chapter.picture, version, 0)
+        yield frame_bytes("CHAP", data, version)
+
+
 def validate(key, value):
     if "\0" in value:
         raise ValueError("text cannot contain a NUL character")
@@ -73,7 +120,7 @@ def validate(key, value):
         raise ValueError("enter a track number or track/total")
 
 
-def update_tag(tag, version, edits, picture=None):
+def update_tag(tag, version, edits, picture=None, chapters=()):
     original = raw_frames(tag, version)
     fields = text_fields(tag, version)
     replacements = dict(edits)
@@ -113,11 +160,12 @@ def update_tag(tag, version, edits, picture=None):
         if not has_separate_lyrics:
             replacements["USLT"] = notes
     new_frames = [make_frame(key, value, version) for key, value in replacements.items() if value]
+    if sum(len(chapter.picture or b"") for chapter in chapters) + len(picture or b"") >= MAX_TAG_SIZE:
+        raise ValueError("combined artwork exceeds the 32 MiB tag limit")
     if picture is not None:
-        mime = {".jpg": b"image/jpeg", ".png": b"image/png"}.get(picture_extension(picture))
-        if not mime or len(picture) >= MAX_TAG_SIZE:
-            raise ValueError("front cover must be a JPEG or PNG smaller than 32 MiB")
-        new_frames.append(frame_bytes("APIC", b"\0" + mime + b"\0\x03\0" + picture, version))
+        new_frames.append(picture_frame(picture, version, 3))
+    if chapters:
+        new_frames.extend(chapter_frames(chapters, int(edits.get("TLEN") or 0), version))
     tag_data = b"".join(kept + new_frames)
     if len(tag_data) > len(tag) and any(key in ("CHAP", "ASPI", "SEEK", "RBUF", "AENC", "POSS") for key, _ in original):
         raise ValueError("not enough ID3 padding to edit without moving audio offsets; original left untouched")
@@ -131,8 +179,8 @@ def identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def update(path, edits, expected=None, *, picture=None):
-    if not edits and picture is None:
+def update(path, edits, expected=None, *, picture=None, chapters=()):
+    if not edits and picture is None and not chapters:
         return
     for key, value in edits.items():
         if key not in FIELDS:
@@ -157,7 +205,7 @@ def update(path, edits, expected=None, *, picture=None):
             else:
                 raise ValueError("file does not start with ID3 or an MPEG audio frame")
 
-            new_tag = update_tag(tag, version, edits, picture)
+            new_tag = update_tag(tag, version, edits, picture, chapters)
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".id3-", delete=False) as target:
                 temp_path = Path(target.name)
                 target.write(new_tag)

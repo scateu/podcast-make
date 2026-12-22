@@ -46,7 +46,13 @@ The optional encoder uses [LAME](https://lame.sourceforge.io/). Install it separ
 python3 encode_mp3.py recording.wav 2026-12-22-episode.mp3
 ```
 
-If you omit the output name, the MP3 is written next to the WAV. The helper prompts for the title, optional show and author, multiline notes (finish with a single `.`), and an optional JPEG or PNG path. It leaves the WAV untouched and refuses to overwrite an MP3. Notes are written to both `COMM` and `USLT`, and the image is embedded as the front cover. Put the resulting MP3 with your other episodes, then run `make`.
+If you omit the output name, the MP3 is written next to the WAV. You can also omit the WAV argument and paste its path when prompted. The helper offers Forecast's bitrate choices (64, 80, 96, 128, 160, 192, 224, 256, or 320 kbps), with **64 kbps** as the default. Use `--bitrate 128` to skip that prompt.
+
+Enter the podcast title, episode title, multiline summary (finish with a single `.`), and an optional JPEG or PNG path. The podcast title also supplies the artist tag unless you pass `--artist`. If you add chapters, enter each one's start time (`MM:SS` or `HH:MM:SS`, with optional milliseconds), title, and optional HTTP(S) link and image. Chapter durations are calculated from the next start time or the end of the WAV.
+
+The helper leaves the WAV untouched and refuses to overwrite an MP3. It writes summary text to both `COMM` and `USLT`, the episode image as the front cover, and chapters as ID3 `CHAP`/`CTOC` frames. Put the MP3 with your other episodes, then run `make`.
+
+The Forecast 0.9.7 (142) binary and archived Forecast-tagged MP3s show the chapter conventions used here: an ordered `toc`, `chp0`/`chp1` IDs, millisecond times, unknown byte offsets, and nested `WXXX` links labeled `chapter url` and `APIC` images. The helper uses those conventions; it does not reproduce Forecast's MP3 bitstream or seek tables.
 
 ## Edit ID3 tags in the terminal
 
