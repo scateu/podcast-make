@@ -1,8 +1,11 @@
 PYTHON ?= python3
 
-.PHONY: all test
+.PHONY: all clean test
 all:
-	$(PYTHON) generate.py
+	$(PYTHON) -B generate.py
+
+clean:
+	$(PYTHON) -B generate.py --clean
 
 test:
-	$(PYTHON) -m unittest -v
+	$(PYTHON) -B -m unittest -v

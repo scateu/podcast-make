@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 
 from edit_id3 import Chapter, make_frame, raw_frames, update
 from encode_mp3 import BITRATES, chapter_time, encode
-from generate import ATOM, ITUNES, build, episode_artwork
+from generate import ATOM, ITUNES, build, clean_exports
 from id3 import export_artwork, pack_syncsafe, read_id3, read_tag, syncsafe, text_fields
 from show_notes import render_notes
 
@@ -109,7 +109,6 @@ class PodcastTests(unittest.TestCase):
         output = export_artwork(self.mp3, self.root / "images" / "embedded")
         self.assertEqual([path.name for path in output], [self.mp3.name + ".png", self.mp3.name + ".2.jpg"])
         self.assertEqual([path.read_bytes() for path in output], [PNG, JPEG])
-        self.assertEqual(episode_artwork(self.mp3, self.root), f"images/embedded/{self.mp3.name}.2.jpg")
         self.assertEqual(self.mp3.read_bytes(), original)
 
     def test_show_notes_render_legacy_markup_and_plain_entities(self):
@@ -217,7 +216,7 @@ class PodcastTests(unittest.TestCase):
         os.utime(untitled, (0, 0))
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             build(self.root)
-        exported = self.root / "images" / "embedded" / (self.mp3.name + ".jpg")
+        exported = self.root / (self.mp3.name + ".jpeg")
         self.assertEqual(exported.read_bytes(), JPEG)
         channel = ET.parse(self.root / "feed.xml").find("channel")
         self.assertFalse((self.root / "podcast.xml").exists())
@@ -240,7 +239,7 @@ class PodcastTests(unittest.TestCase):
         self.assertEqual(UUID(guid.text).version, 5)
         html = (self.root / "index.html").read_text()
         self.assertIn(f'id="{guid.text}"', html)
-        self.assertIn(f'<img class="episode-artwork" src="images/embedded/{self.mp3.name}.jpg"', html)
+        self.assertIn(f'<img class="episode-artwork" src="{self.mp3.name}.jpeg"', html)
         self.assertEqual(html.count('class="episode-artwork"'), 1)
         self.assertIn("中文 &lt;title&gt; &amp; &quot;test&quot;", html)
         self.assertIn('rel="alternate" type="application/rss+xml" title="Test show" href="feed.xml"', html)
@@ -266,6 +265,189 @@ class PodcastTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             build(self.root)
         self.assertEqual(ET.parse(self.root / "feed.xml").findtext("channel/item/guid"), guid.text)
+
+    def test_flat_site_rebuild_adds_mp3_and_writes_no_directories(self):
+        guid = 'http://pod.example/?."name=old.m4a'
+        config = self.root / "site_info.json"
+        cover = self.root / "podcast-cover.jpeg"
+        cover.write_bytes(JPEG)
+        cover_mtime = cover.stat().st_mtime_ns
+        config.write_text(json.dumps({"base_url": "https://pod.example/", "artwork": cover.name,
+                                     "episodes": {self.mp3.name: {"guid": guid, "published": "2024-11-24T17:38:01+08:00"}}}))
+        self.mp3.write_bytes(tagged(make_frame("TIT2", "Existing episode", 3)))
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        item = ET.parse(self.root / "feed.xml").find("channel/item")
+        self.assertEqual(item.findtext("guid"), guid)
+        image = ET.parse(self.root / "feed.xml").find(f"channel/{{{ITUNES}}}image")
+        self.assertEqual(image.get("href"), "https://pod.example/podcast-cover.jpeg")
+        self.assertIn('<img src="podcast-cover.jpeg"', (self.root / "index.html").read_text())
+        self.assertEqual(item.findtext("pubDate"), "Sun, 24 Nov 2024 17:38:01 +0800")
+        old_item = ET.tostring(item)
+        newcomer = self.root / "2024-11-25-new.mp3"
+        audio = tagged(make_frame("TIT2", "New episode", 3) + frame(b"APIC", b"\0image/jpeg\0\x03\0" + JPEG))
+        newcomer.write_bytes(audio)
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        new, old = ET.parse(self.root / "feed.xml").findall("channel/item")
+        self.assertEqual(ET.tostring(old), old_item)
+        self.assertEqual(new.findtext("title"), "New episode")
+        self.assertEqual(new.find("enclosure").get("url"), "https://pod.example/2024-11-25-new.mp3")
+        self.assertEqual((self.root / (newcomer.name + ".jpeg")).read_bytes(), JPEG)
+        self.assertEqual((cover.read_bytes(), cover.stat().st_mtime_ns), (JPEG, cover_mtime))
+        self.assertEqual(newcomer.read_bytes(), audio)
+        self.assertFalse(any(path.is_dir() for path in self.root.iterdir()))
+
+    def test_episode_json_supplies_missing_tags_and_overrides_selected_fields(self):
+        old = self.root / "2024-01-01-untagged.mp3"
+        old.write_bytes(AUDIO)
+        sidecar = old.with_suffix(".mp3.json")
+        sidecar.write_text(json.dumps({"title": "Early recording", "description": "Notes from JSON",
+                                       "author": "Guest", "duration": 125, "published": "2024-01-01T15:30:00+08:00"}))
+        self.mp3.write_bytes(tagged(make_frame("TIT2", "Title from ID3", 3)
+                                    + make_frame("COMM", "Notes from ID3", 3)
+                                    + make_frame("TLEN", "90000", 3)))
+        (self.root / "podcast-cover.jpeg").write_bytes(JPEG)
+        (self.root / "site_info.json").write_text(json.dumps({
+            "base_url": "https://pod.example/", "artwork": "podcast-cover.jpeg",
+            "episodes": {self.mp3.name: {"title": "Title from site JSON", "guid": "published-guid"}},
+        }))
+        self.mp3.with_suffix(".mp3.json").write_text(json.dumps({"title": "Corrected title"}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        tagged_item, old_item = ET.parse(self.root / "feed.xml").findall("channel/item")
+        self.assertEqual(tagged_item.findtext("title"), "Corrected title")
+        self.assertEqual(tagged_item.findtext("description"), "Notes from ID3")
+        self.assertEqual(tagged_item.findtext("guid"), "published-guid")
+        self.assertEqual(tagged_item.findtext(f"{{{ITUNES}}}duration"), "90")
+        self.assertEqual(old_item.findtext("title"), "Early recording")
+        self.assertEqual(old_item.findtext("description"), "Notes from JSON")
+        self.assertEqual(old_item.findtext(f"{{{ITUNES}}}author"), "Guest")
+        self.assertEqual(old_item.findtext(f"{{{ITUNES}}}duration"), "125")
+        self.assertEqual(old_item.findtext("pubDate"), "Mon, 01 Jan 2024 15:30:00 +0800")
+        self.assertIn("Notes from JSON", (self.root / "index.html").read_text())
+        self.assertEqual(old.read_bytes(), AUDIO)
+        sidecar.write_text('{"titel": "typo"}')
+        with self.assertRaisesRegex(ValueError, "unknown fields: titel"):
+            build(self.root, flat=True)
+
+    def test_make_bootstraps_then_preserves_edited_json_and_jpeg(self):
+        config = self.root / "site_info.json"
+        config.write_text(json.dumps({"base_url": "https://pod.example/", "title": "Show", "author": "Host"}))
+        self.mp3.write_bytes(tagged(make_frame("TIT2", "Original title", 3)
+                                    + make_frame("COMM", "Original notes", 3)
+                                    + frame(b"APIC", b"\0image/jpeg\0\x03\0" + JPEG)))
+        untagged = self.root / "2024-01-01-early.mp3"
+        untagged.write_bytes(AUDIO)
+        first_build = io.StringIO()
+        warnings = io.StringIO()
+        with contextlib.redirect_stdout(first_build), contextlib.redirect_stderr(warnings):
+            build(self.root, flat=True)
+        metadata = self.mp3.with_suffix(".mp3.json")
+        artwork = self.mp3.with_suffix(".mp3.jpeg")
+        saved = json.loads(metadata.read_text())
+        self.assertEqual(saved["title"], "Original title")
+        self.assertEqual(saved["description"], "Original notes")
+        self.assertEqual(artwork.read_bytes(), JPEG)
+        self.assertIn("no usable embedded tags", warnings.getvalue())
+        self.assertIn("no embedded JPEG", first_build.getvalue())
+        self.assertIn(f"{metadata.name}  (ID3 + defaults)", first_build.getvalue())
+        self.assertIn("title: ID3; date: filename", first_build.getvalue())
+        self.assertIn(f"{artwork.name}  (ID3 APIC)", first_build.getvalue())
+        self.assertIn("defaults; no usable embedded tags", first_build.getvalue())
+        self.assertEqual(json.loads(untagged.with_suffix(".mp3.json").read_text())["title"], untagged.stem)
+        self.assertFalse(untagged.with_suffix(".mp3.jpeg").exists())
+        saved["title"] = "Manually edited"
+        metadata.write_text(json.dumps(saved))
+        artwork.write_bytes(JPEG + b"manual edit")
+        originals = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (metadata, artwork)}
+        stdout = io.StringIO()
+        with patch("generate.read_tag") as read, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            read.side_effect = AssertionError("the complete episode must not be read again")
+            # Supply artwork to the second episode too, so neither needs inspection.
+            untagged.with_suffix(".mp3.jpeg").write_bytes(JPEG)
+            build(self.root, flat=True)
+            read.assert_not_called()
+        self.assertIn(f"JSON   reused   {metadata.name}  (exists; export skipped)", stdout.getvalue())
+        self.assertIn(f"JPEG   reused   {artwork.name}  (exists; export skipped)", stdout.getvalue())
+        self.assertEqual(originals, {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in originals})
+        self.assertEqual(ET.parse(self.root / "feed.xml").findtext("channel/item/title"), "Manually edited")
+        self.assertIn("Manually edited", (self.root / "index.html").read_text())
+
+    def test_m4a_bootstraps_metadata_jpeg_and_audio_mp4_enclosure(self):
+        def box(kind, content):
+            return struct.pack(">I4s", len(content) + 8, kind) + content
+
+        def entry(kind, value, type_=1):
+            return box(kind, box(b"data", struct.pack(">II", type_, 0) + value))
+
+        items = (entry(b"\xa9nam", "M4A 标题".encode()) + entry(b"\xa9cmt", b"M4A notes")
+                 + entry(b"\xa9ART", b"Artist") + entry(b"covr", PNG, 14) + entry(b"covr", JPEG, 13))
+        duration = box(b"mvhd", struct.pack(">5I", 0, 0, 0, 1000, 73000))
+        metadata = box(b"moov", duration + box(b"udta", box(b"meta", bytes(4) + box(b"ilst", items))))
+        recording = self.root / "2024-11-25-episode.m4a"
+        recording.write_bytes(box(b"mdat", b"sample audio") + metadata)
+        (self.root / "site_info.json").write_text('{"base_url": "https://pod.example/"}')
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            build(self.root, flat=True)
+        saved = json.loads(recording.with_suffix(".m4a.json").read_text())
+        self.assertEqual((saved["title"], saved["description"], saved["author"], saved["duration"]),
+                         ("M4A 标题", "M4A notes", "Artist", 73))
+        self.assertEqual(recording.with_suffix(".m4a.jpeg").read_bytes(), JPEG)
+        self.assertIn("(M4A tags + defaults)", stdout.getvalue())
+        self.assertIn("(M4A cover art)", stdout.getvalue())
+        item = ET.parse(self.root / "feed.xml").find("channel/item")
+        self.assertEqual(item.find("enclosure").get("type"), "audio/mp4")
+        self.assertEqual(item.find("enclosure").get("url"), "https://pod.example/" + recording.name)
+
+    def test_clean_only_removes_reproducible_sidecars(self):
+        config = self.root / "site_info.json"
+        (self.root / "podcast-cover.jpeg").write_bytes(JPEG)
+        config.write_text(json.dumps({"base_url": "https://pod.example/", "artwork": "podcast-cover.jpeg",
+                                     "episodes": {self.mp3.name: {"guid": "published-guid", "title": "Site override"}}}))
+        audio = tagged(make_frame("TIT2", "Tagged title", 3) + frame(b"APIC", b"\0image/jpeg\0\x03\0" + JPEG))
+        edited = self.root / "2024-11-25-edited.mp3"
+        malformed = self.root / "2024-11-26-invalid.mp3"
+        untagged = self.root / "2024-11-27-untagged.mp3"
+        for path in (self.mp3, edited, malformed):
+            path.write_bytes(audio)
+        untagged.write_bytes(AUDIO)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            build(self.root, flat=True)
+
+        metadata, artwork = self.mp3.with_suffix(".mp3.json"), self.mp3.with_suffix(".mp3.jpeg")
+        metadata.write_text(json.dumps(json.loads(metadata.read_text()), sort_keys=True))
+        original = json.loads(metadata.read_text())
+        edit_json, edit_jpeg = edited.with_suffix(".mp3.json"), edited.with_suffix(".mp3.jpeg")
+        edit_json.write_text('{"title": "Keep my edit"}')
+        edit_jpeg.write_bytes(JPEG + b"edited")
+        invalid_json, linked = malformed.with_suffix(".mp3.json"), untagged.with_suffix(".mp3.jpeg")
+        invalid_json.write_text('{"title": "Incomplete"')
+        linked.symlink_to(edit_jpeg)
+        keep = (edit_json, edit_jpeg, invalid_json, linked, untagged.with_suffix(".mp3.json"), config,
+                self.mp3, self.root / "feed.xml", self.root / "index.html", self.root / "podcast-cover.jpeg")
+        before = {file: (file.read_bytes(), file.lstat().st_mtime_ns) for file in keep}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            clean_exports(self.root, flat=True)
+        self.assertFalse(metadata.exists())
+        self.assertFalse(artwork.exists())
+        self.assertEqual(before, {file: (file.read_bytes(), file.lstat().st_mtime_ns) for file in keep})
+        self.assertIn("matches a fresh export (ID3 + site overrides + defaults)", out.getvalue())
+        self.assertIn("matches embedded JPEG byte for byte", out.getvalue())
+        self.assertIn("differs from a fresh export", out.getvalue())
+        self.assertIn("differs from embedded JPEG", out.getvalue())
+        self.assertIn("no usable embedded tags", out.getvalue())
+        self.assertIn("cannot verify JSON", out.getvalue())
+        self.assertIn("not a regular file", out.getvalue())
+        self.assertIn("Clean summary · 3 removed, 5 kept", out.getvalue())
+
+        invalid_json.unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(self.root, flat=True)
+        self.assertEqual(json.loads(metadata.read_text()), original)
+        self.assertEqual(artwork.read_bytes(), JPEG)
 
 
 if __name__ == "__main__":

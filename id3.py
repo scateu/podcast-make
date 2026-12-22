@@ -1,4 +1,4 @@
-"""Read ID3v2.3/v2.4 podcast metadata and embedded artwork."""
+"""Read ID3v2.3/v2.4 and common M4A podcast metadata and artwork."""
 
 import re
 
@@ -134,19 +134,99 @@ def picture_extension(data):
     return None
 
 
-def export_artwork(path, directory):
-    """Write APIC pictures verbatim; never follow linked pictures or use tag text as a filename."""
-    exported = []
-    for _, encoding, frame in frames(*read_tag(path), wanted={b"APIC"}):
+def tag_pictures(tag, version, flags):
+    """Yield embedded APIC images; linked pictures are never fetched."""
+    for _, encoding, frame in frames(tag, version, flags, wanted={b"APIC"}):
         mime, separator, body = frame.partition(b"\0")
         if not separator or not body or mime == b"-->":
             continue
         parts = split_description(body[1:], encoding)  # Skip the one-byte picture type.
         if parts is None or not (extension := picture_extension(parts[1])):
             continue
+        yield extension, parts[1]
+
+
+def pictures(path):
+    return tag_pictures(*read_tag(path))
+
+
+def export_artwork(path, directory):
+    """Write APIC pictures verbatim using names derived from the MP3 filename."""
+    exported = []
+    for extension, data in pictures(path):
         serial = f".{len(exported) + 1}" if exported else ""
         output = directory / (path.name + serial + extension)
         directory.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(parts[1])
+        output.write_bytes(data)
         exported.append(output)
     return exported
+
+
+def boxes(source, start, end):
+    """Yield the type and payload bounds of boxes without reading audio data."""
+    while start + 8 <= end:
+        source.seek(start)
+        header = source.read(8)
+        if len(header) != 8:
+            return
+        size = int.from_bytes(header[:4], "big")
+        payload = start + 8
+        if size == 1:
+            extended = source.read(8)
+            if len(extended) != 8:
+                return
+            size = int.from_bytes(extended, "big")
+            payload += 8
+        elif size == 0:
+            size = end - start
+        limit = start + size
+        if not payload <= limit <= end:
+            return
+        yield header[4:8], payload, limit
+        start = limit
+
+
+def read_m4a(path, *, metadata=True, artwork=True):
+    """Read iTunes-style M4A metadata and the first JPEG from moov/udta/meta/ilst."""
+    names = {b"\xa9nam": "TIT2", b"\xa9alb": "TALB", b"\xa9ART": "TPE1", b"aART": "TPE1",
+             b"\xa9day": "TDRC", b"desc": "COMM", b"ldes": "COMM", b"\xa9cmt": "COMM", b"\xa9lyr": "USLT"}
+    fields, jpeg = {}, None
+    with path.open("rb") as source:
+        source.seek(0, 2)
+        end = source.tell()
+
+        def visit(start, stop, parent=b""):
+            nonlocal jpeg
+            for kind, begin, limit in boxes(source, start, stop):
+                if (parent, kind) in {(b"", b"moov"), (b"moov", b"udta"), (b"moov", b"meta"),
+                                     (b"udta", b"meta"), (b"meta", b"ilst")}:
+                    visit(begin + (4 if kind == b"meta" else 0), limit, kind)
+                elif parent == b"moov" and kind == b"mvhd" and metadata:
+                    source.seek(begin)
+                    header = source.read(min(limit - begin, 32))
+                    offset = {0: 12, 1: 20}.get(header[0]) if header else None
+                    width = 4 if offset == 12 else 8
+                    if offset and len(header) >= offset + 4 + width:
+                        scale = int.from_bytes(header[offset:offset + 4], "big")
+                        duration = int.from_bytes(header[offset + 4:offset + 4 + width], "big")
+                        if scale and duration != (1 << (8 * width)) - 1:
+                            fields["TLEN"] = str(duration * 1000 // scale)
+                elif parent == b"ilst" and ((metadata and kind in names) or (artwork and kind == b"covr" and jpeg is None)):
+                    for type_, data, end in boxes(source, begin, limit):
+                        if type_ != b"data" or not 8 < end - data <= MAX_TAG_SIZE:
+                            continue
+                        source.seek(data)
+                        encoding = int.from_bytes(source.read(4), "big") & 0xffffff
+                        source.read(4)  # locale
+                        value = source.read(end - data - 8)
+                        if kind == b"covr":
+                            if picture_extension(value) == ".jpg":
+                                jpeg = value
+                                break
+                        elif encoding in (1, 2):
+                            text = value.decode("utf-16-be" if encoding == 2 else "utf-8", errors="replace").strip("\ufeff\0 \t\r\n")
+                            if text and (names[kind] not in fields or kind in (b"ldes", b"\xa9ART")):
+                                fields[names[kind]] = text
+
+        visit(0, end)
+    return fields, jpeg

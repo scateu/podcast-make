@@ -10,13 +10,39 @@ Turn a directory of tagged MP3s into an RSS feed and a static episode page. Buil
 4. Publish the generated files, the referenced artwork, and your MP3s at the configured URL. Serve them without authentication from a host that supports `HEAD` and byte-range requests. Serve `feed.xml` as `application/rss+xml` or `application/xml` and MP3s as `audio/mpeg`. Sample audio and the Forecast ZIP are not tracked in Git.
 5. In Apple Podcasts on macOS, choose **File → Add a Show by URL…** and enter your public `feed.xml` URL. This tests playback without listing the show. Directory publication is a separate step in Apple Podcasts Connect.
 
-`make` also extracts embedded MP3 artwork to `images/embedded/`, for example `images/embedded/episode.mp3.jpg`. Extra images in the same MP3 use `.2`, `.3`, and so on before the image extension. JPEG, PNG, GIF, and WebP images are exported without re-encoding; linked images are ignored. `index.html` displays the first embedded JPEG for each episode that has one. Publish `images/embedded/` alongside the page. The configured show cover and RSS feed are unchanged.
+For `episode.mp3`, `make` creates `episode.mp3.json` and extracts the first embedded JPEG to `episode.mp3.jpeg`. It also supports `.m4a` with common iTunes-style tags, using `.m4a.json` and `.m4a.jpeg` names. If the audio lacks tags, `make` warns and writes editable JSON defaults. If it lacks a JPEG, `make` warns and leaves the image absent. It prints a skip message for each existing JSON or JPEG and never overwrites it. The episode page and feed use these files; the source audio is unchanged.
+
+`make clean` removes only reproducible episode files: JSON with usable audio tags and the same values as a fresh export (including site overrides), and JPEGs that match the embedded bytes exactly. It reports why each file was removed or kept. Edited files, JSON for untagged audio, audio itself, the feed, and the page are left alone. Run `make` to recreate removed files before serving the site.
 
 The HTML page renders basic show-note formatting, including escaped HTML from the legacy feeds. Only a small set of formatting tags and HTTP(S) links is allowed. The RSS descriptions retain their original content.
 
 The default `example.com` URL builds a **draft**. Open `index.html` locally to preview the page and its players. See Apple’s [RSS feed requirements](https://podcasters.apple.com/support/823-podcast-requirements) and [test instructions](https://podcasters.apple.com/support/828-test-your-podcast).
 
-Once your show has an Apple Podcasts listing, add this optional top-level field to `podcast.json` (with a comma separating it from the other fields):
+### Folder layout
+
+- `linux-sites/` — the local flat upload bundle. Each hostname folder contains its own `site_info.json`, `podcast-cover.jpeg`, build scripts, and audio. Add a new episode to that same folder and run `make`; it generates episode JSON, JPEGs, `feed.xml`, and `index.html` beside the audio.
+- `local/reference/feeds/` — the two original Podcast Generator feeds, kept unchanged for comparison. The flat builds do not read them.
+- `local/reference/original-media/` — original audio, slides, and artwork not duplicated byte for byte in the flat sites. Not needed on the server.
+- `local/demo/` — local sample MP3s and generated pages, when present. If the repository root has no MP3s, plain `make` builds the demo here using the root `podcast.json`. The preview is `local/demo/index.html`.
+- `local/reference/forecast/` — local Forecast ZIP and screenshots. Not needed to build anything.
+
+### Flat-site settings
+
+To start a flat site in a new directory, copy `generate.py`, `id3.py`, `show_notes.py`, and `Makefile` into it. Add your audio and cover JPEG beside a `site_info.json` such as:
+
+```json
+{
+  "base_url": "https://podcast.example.org/",
+  "title": "My podcast",
+  "artwork": "podcast-cover.jpeg"
+}
+```
+
+`artwork` is a filename, not image data. If your config still contains a base64 `cover_jpeg` field, keep the existing `podcast-cover.jpeg` and replace that field with `artwork`. The cover is read in place and never overwritten in flat mode. When a cover is not configured, the build uses an available episode JPEG or reports a missing cover.
+
+Run `make` in the directory. Configure the web server to expose only `feed.xml`, `index.html`, referenced images, and audio. Do not serve the JSON or build scripts.
+
+Once your show has an Apple Podcasts listing, add this optional top-level field to `podcast.json` or `site_info.json` (with a comma separating it from the other fields):
 
 ```json
 "apple_podcasts_url": "https://podcasts.apple.com/us/podcast/example/id1234567890"
@@ -34,9 +60,21 @@ Use your show's link and rerun `make`. The button appears next to RSS in `index.
 | Duration | `TLEN` milliseconds, rounded to seconds; omitted if absent |
 | Date | Complete `TDRL`, `TDRC`, or `TYER` + `TDAT`; then a `YYYY-MM-DD` filename prefix; then file modification time. Untimed dates use midnight UTC. |
 
+Edit the generated `episode.mp3.json` (or create your own before the first build) to correct individual fields:
+
+```json
+{
+  "title": "Early recording",
+  "description": "Show notes for this episode",
+  "published": "2019-07-21T15:16:00+08:00"
+}
+```
+
+You can also set `author`, `duration` (integer seconds), and `guid` (leave an already published GUID unchanged). The per-file JSON overrides matching fields in `site_info.json` → `episodes`, if present; fields absent from both use embedded metadata and the usual defaults. Changes to the audio tags do not replace a saved JSON file. To supply missing artwork or replace an exported image, put your own JPEG at `episode.mp3.jpeg`.
+
 Episodes are newest first. Keep each published MP3 filename and the show's `guid_namespace` unchanged: they determine the episode GUID, independent of the title or hosting URL. The RSS structure follows [PodcastGenerator](https://github.com/PodcastGenerator/PodcastGenerator)'s `core/feed_generator.php` (inspected at `4e4fcbd`). PodcastGenerator reads XML sidecars; this implementation uses ID3 instead and writes RSS with Python's XML serializer.
 
-For the two archived Podcast Generator sites, see [the migration instructions](real-site-migration/README.md). Their builds preserve the published feeds' GUIDs and formatting.
+For the two migrated sites, see `linux-sites/README.md` in the local upload bundle. The flat builds preserve the published audio GUIDs, but their enclosure URLs point to the site root.
 
 ## Encode a WAV and tag it for the feed
 
@@ -57,7 +95,7 @@ The Forecast 0.9.7 (142) binary and archived Forecast-tagged MP3s show the chapt
 ## Edit ID3 tags in the terminal
 
 ```sh
-python3 edit_id3.py 2024-11-24-Bai.mp3
+python3 edit_id3.py local/demo/2024-11-24-Bai.mp3
 make
 ```
 
