@@ -1,0 +1,139 @@
+import contextlib
+import io
+import json
+import os
+import struct
+import tempfile
+import unittest
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from uuid import UUID
+from xml.etree import ElementTree as ET
+
+from edit_id3 import make_frame, raw_frames, update
+from generate import ATOM, ITUNES, build
+from id3 import pack_syncsafe, read_id3, syncsafe
+
+
+AUDIO = b"\xff\xfb\x54\xc4" + b"sample audio bytes" + b"TAG" + bytes(125)
+
+
+def frame(key, value, version=3, flag=0):
+    size = pack_syncsafe(len(value)) if version == 4 else len(value).to_bytes(4, "big")
+    return key + size + bytes((0, flag)) + value
+
+
+def tagged(body, version=3, flags=0):
+    return b"ID3" + bytes((version, 0, flags)) + pack_syncsafe(len(body)) + body + AUDIO
+
+
+class PodcastTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.mp3 = self.root / "2024-11-24-Bai.mp3"
+
+    def test_forecast_utf16_with_artwork_and_chapters(self):
+        artwork = frame(b"APIC", b"\0image/jpeg\0\x03\0\xff\xd8\xff\xd9")
+        chapter = frame(b"CHAP", b"ch1\0" + bytes(16) + make_frame("TIT2", "开场", 3))
+        notes = "简介\nForecast & friends"
+        tag = (artwork + chapter + make_frame("TIT2", "老白小哥", 3)
+               + make_frame("COMM", notes, 3) + make_frame("USLT", notes, 3) + bytes(200))
+        self.mp3.write_bytes(tagged(tag))
+        old_mtime = self.mp3.stat().st_mtime_ns
+        self.assertEqual(read_id3(self.mp3)["COMM"], notes)
+        update(self.mp3, {"TIT2": "新标题", "notes": "更新\n第二行", "date": "2024-11-24"})
+        data = self.mp3.read_bytes()
+        fields = read_id3(self.mp3)
+        self.assertEqual(fields["TIT2"], "新标题")
+        self.assertEqual(fields["COMM"], "更新\n第二行")
+        self.assertEqual(fields["COMM"], fields["USLT"])
+        self.assertEqual((fields["TYER"], fields["TDAT"]), ("2024", "2411"))
+        self.assertEqual(syncsafe(data[6:10]), len(tag))
+        self.assertEqual(data[10 + len(tag):], AUDIO)
+        self.assertEqual(dict(raw_frames(data[10:10 + len(tag)], 3))["APIC"], artwork)
+        self.assertIn(("CHAP", chapter), raw_frames(data[10:10 + len(tag)], 3))
+        self.assertEqual(self.mp3.stat().st_mtime_ns, old_mtime)
+
+    def test_id3v24_size_and_lyrics_preservation(self):
+        lyrics = make_frame("USLT", "different from the comment", 4)
+        title = "长" * 65
+        self.mp3.write_bytes(tagged(make_frame("TIT2", title, 4) + lyrics + make_frame("COMM", "notes", 4), 4))
+        self.assertEqual(read_id3(self.mp3)["TIT2"], title)
+        update(self.mp3, {"notes": "new notes", "date": "2025-03-04"})
+        self.assertEqual(read_id3(self.mp3)["TDRC"], "2025-03-04")
+        self.assertEqual(read_id3(self.mp3)["USLT"], "different from the comment")
+        self.assertEqual(read_id3(self.mp3)["COMM"], "new notes")
+        self.assertTrue(self.mp3.read_bytes().endswith(AUDIO))
+
+    def test_unsigned_tag_flags_supported_for_reading_not_editing(self):
+        encoded = b"\0A\xff\x00\xe1"
+        body = b"\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00"  # v2.3 extended header
+        original = tagged(body + b"TIT2" + b"\0\0\0\x04\0\0" + encoded, flags=0xc0)
+        self.mp3.write_bytes(original)
+        self.assertEqual(read_id3(self.mp3)["TIT2"], "Aÿá")
+        with self.assertRaisesRegex(ValueError, "tag-level flags"):
+            update(self.mp3, {"TIT2": "new"})
+        self.assertEqual(self.mp3.read_bytes(), original)
+
+    def test_refuses_to_grow_tag_with_chapter_offsets(self):
+        original = tagged(frame(b"CHAP", b"ch\0" + bytes(16)))
+        self.mp3.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "moving audio offsets"):
+            update(self.mp3, {"TIT2": "new"})
+        self.assertEqual(self.mp3.read_bytes(), original)
+
+    def test_add_tag_to_untagged_file(self):
+        self.mp3.write_bytes(AUDIO)
+        update(self.mp3, {"TIT2": "标题", "TRCK": "7/15"})
+        self.assertEqual(read_id3(self.mp3), {"TIT2": "标题", "TRCK": "7/15"})
+        self.assertTrue(self.mp3.read_bytes().endswith(AUDIO))
+
+    def test_feed_and_page(self):
+        config = json.loads(Path(__file__).with_name("podcast.json").read_text())
+        config.update(base_url="https://pod.example/show", category="Society & Culture:Documentary")
+        settings = self.root / "podcast.json"
+        settings.write_text(json.dumps(config))
+        self.mp3.write_bytes(tagged(make_frame("TIT2", '中文 <title> & "test"', 3)
+                                    + make_frame("TALB", "Test show", 3)
+                                    + make_frame("COMM", "Line 1 & Line 2", 3)
+                                    + make_frame("TLEN", "3585841", 3)
+                                    + make_frame("TYER", "2023", 3)))
+        untitled = self.root / "older & untagged.MP3"
+        untitled.write_bytes(AUDIO)
+        os.utime(untitled, (0, 0))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            build(self.root)
+        channel = ET.parse(self.root / "podcast.xml").find("channel")
+        namespace = {"itunes": ITUNES, "atom": ATOM}
+        self.assertEqual(channel.findtext("title"), "Test show")
+        self.assertEqual(channel.find("atom:link", namespace).get("href"), "https://pod.example/show/podcast.xml")
+        self.assertEqual(channel.find("itunes:category/itunes:category", namespace).get("text"), "Documentary")
+        newest, older = channel.findall("item")
+        self.assertEqual(newest.findtext("title"), '中文 <title> & "test"')
+        self.assertEqual(parsedate_to_datetime(newest.findtext("pubDate")).date().isoformat(), "2024-11-24")
+        self.assertEqual(newest.findtext("itunes:duration", namespaces=namespace), "3586")
+        self.assertEqual(newest.find("enclosure").attrib,
+                         {"url": "https://pod.example/show/2024-11-24-Bai.mp3",
+                          "length": str(self.mp3.stat().st_size), "type": "audio/mpeg"})
+        self.assertEqual(older.findtext("title"), "older & untagged")
+        self.assertTrue(older.find("enclosure").get("url").endswith("older%20%26%20untagged.MP3"))
+        self.assertIsNone(older.find("itunes:duration", namespace))
+        guid = newest.find("guid")
+        self.assertEqual(guid.get("isPermaLink"), "false")
+        self.assertEqual(UUID(guid.text).version, 5)
+        self.assertIn(f'id="{guid.text}"', (self.root / "index.html").read_text())
+        self.assertIn("中文 &lt;title&gt; &amp; &quot;test&quot;", (self.root / "index.html").read_text())
+        cover_header = (self.root / "podcast-cover.png").read_bytes()[16:26]
+        self.assertEqual(struct.unpack(">IIBB", cover_header), (1400, 1400, 8, 2))
+        config["base_url"] = "https://new.pod.example/"
+        settings.write_text(json.dumps(config))
+        update(self.mp3, {"TIT2": "new title"})
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            build(self.root)
+        self.assertEqual(ET.parse(self.root / "podcast.xml").findtext("channel/item/guid"), guid.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

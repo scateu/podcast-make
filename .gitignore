@@ -1,0 +1,6 @@
+__pycache__/
+/index.html
+/podcast.xml
+/podcast-cover.png
+*.mp3
+/Forecast_*.zip

@@ -1,0 +1,12 @@
+{
+  "base_url": "https://example.com/podcast/",
+  "title": "",
+  "description": "",
+  "author": "",
+  "owner_email": "podcast@example.com",
+  "language": "zh-CN",
+  "category": "Society & Culture",
+  "explicit": false,
+  "artwork": "",
+  "guid_namespace": "0e537782-1b27-43fe-9788-89020c7f6104"
+}
